@@ -183,8 +183,9 @@ must be nonempty (use `@auto` for upstream discovery). Active selection preserve
 excluded local content during cleanup so shared packages are not deleted merely
 because a different scope was selected. Review obsolete branches separately.
 
-The `[packages]` section defines common debug/test package-name segments and file
-suffixes. APT/YUM use it directly. Generate the equivalent rsync filter file with:
+The `[packages]` section defaults to excluding only directories named `debug`
+from rsync directory mirrors. APT/YUM retain every package referenced by the
+selected indexes. Generate the rsync filter file with:
 
 ```sh
 python3 synora-scripts/helpers/package_policy.py --rsync-filters > /tmp/package-filters.rules

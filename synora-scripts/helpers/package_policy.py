@@ -1,4 +1,4 @@
-"""Shared default exclusions for debug symbols and test packages."""
+"""Shared directory exclusions and optional explicit package filters."""
 import fnmatch
 import os
 from pathlib import Path
@@ -38,7 +38,8 @@ def prune_excluded(root):
 
 def file_patterns():
     """Generate the shared rsync filename policy without redundant patterns."""
-    patterns = {'*' + suffix for suffix in SUFFIXES}
+    patterns = {name + '/' for name in configuration()['packages'].get('exclude_directories', [])}
+    patterns.update('*' + suffix for suffix in SUFFIXES)
     for token in TOKENS:
         patterns.update((token + '-*.rpm', '*-' + token + '-*.rpm'))
         for suffix in ('.deb', '.udeb', '.ddeb'):
