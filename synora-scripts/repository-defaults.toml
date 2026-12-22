@@ -2,7 +2,8 @@ schema = 1
 
 [packages]
 exclude_segments = []
-exclude_directories = ["debug"]
+exclude_directories = ["dbg", "debug"]
+exclude_deb_name_suffixes = ["-dbg"]
 exclude_suffixes = []
 
 # Optional [groups] entries override discovery; all repositories share these names.

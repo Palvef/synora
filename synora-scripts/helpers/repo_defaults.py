@@ -23,10 +23,12 @@ def read_config(path, stamp):
     if config.get('schema') != 1 or set(config) - {'schema', 'groups', 'discovery', 'defaults', 'repositories', 'packages'}:
         raise ValueError('Invalid repository defaults schema')
     packages = config.get('packages', {})
-    if set(packages) - {'exclude_segments', 'exclude_suffixes', 'exclude_directories'}:
+    if set(packages) - {'exclude_segments', 'exclude_suffixes', 'exclude_directories', 'exclude_deb_name_suffixes'}:
         raise ValueError('Invalid package defaults')
     for key, values in packages.items():
         pattern = r'[a-z][a-z0-9]*' if key in ('exclude_segments', 'exclude_directories') else r'\.[a-z0-9]+'
+        if key == 'exclude_deb_name_suffixes':
+            pattern = r'-[a-z][a-z0-9]*'
         if not isinstance(values, list) or any(not isinstance(v, str) or not re.fullmatch(pattern, v) for v in values):
             raise ValueError('Invalid package exclusion values')
     for name, values in config.get('groups', {}).items():

@@ -183,9 +183,10 @@ must be nonempty (use `@auto` for upstream discovery). Active selection preserve
 excluded local content during cleanup so shared packages are not deleted merely
 because a different scope was selected. Review obsolete branches separately.
 
-The `[packages]` section defaults to excluding only directories named `debug`
-from rsync directory mirrors. APT/YUM retain every package referenced by the
-selected indexes. Generate the rsync filter file with:
+The shared policy excludes `debug/` and `dbg/` directories from rsync mirrors
+and Debian `*-dbg_*.deb` files from rsync and APT downloads. Original APT
+indexes can still reference these omitted packages. RPM names such as
+`php-dbg` and `pcp-testsuite` are retained. Generate the rsync filter file with:
 
 ```sh
 python3 synora-scripts/helpers/package_policy.py --rsync-filters > /tmp/package-filters.rules

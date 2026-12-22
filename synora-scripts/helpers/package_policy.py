@@ -6,6 +6,7 @@ from repo_defaults import configuration
 
 TOKENS = tuple(configuration()['packages']['exclude_segments'])
 SUFFIXES = tuple(configuration()['packages']['exclude_suffixes'])
+DEB_SUFFIXES = tuple(configuration()['packages'].get('exclude_deb_name_suffixes', []))
 NAME_PATTERNS = tuple(p for token in TOKENS for p in (token, token+'-*', '*-'+token, '*-'+token+'-*'))
 
 def excluded(name, section=''):
@@ -23,6 +24,8 @@ def package_name(path):
 
 def excluded_file(path):
     name = package_name(path)
+    if name and str(path).endswith('.deb') and name.endswith(DEB_SUFFIXES):
+        return True
     return str(path).endswith(SUFFIXES) or (name is not None and excluded(name))
 
 def prune_excluded(root):
@@ -40,6 +43,7 @@ def file_patterns():
     """Generate the shared rsync filename policy without redundant patterns."""
     patterns = {name + '/' for name in configuration()['packages'].get('exclude_directories', [])}
     patterns.update('*' + suffix for suffix in SUFFIXES)
+    patterns.update('*' + suffix + '_*.deb' for suffix in DEB_SUFFIXES)
     for token in TOKENS:
         patterns.update((token + '-*.rpm', '*-' + token + '-*.rpm'))
         for suffix in ('.deb', '.udeb', '.ddeb'):
