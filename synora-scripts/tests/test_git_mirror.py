@@ -34,6 +34,21 @@ class GitMirrorTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 deadline()
 
+    def test_unlimited_is_explicit_and_executes_git_without_a_timer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "large.git"
+            subprocess.run(["git", "init", "--bare", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "synora.syncTimeout", "unlimited"], check=True)
+            result = subprocess.run(["bash", "-ec", """
+                source "$1"
+                duration=$(git_mirror_timeout "$2")
+                test "$duration" = unlimited
+                git() { echo "direct $*"; return 17; }
+                git_mirror_transfer "$duration" remote update --prune
+            """, "bash", str(HELPER), str(repo)], text=True, capture_output=True)
+            self.assertEqual(result.returncode, 17, result.stderr)
+            self.assertIn("direct remote update --prune", result.stdout)
+
     def test_local_mirror_and_incremental_deadline(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source"

@@ -32,8 +32,8 @@ git_mirror_timeout() {
 			duration=6h
 		fi
 	fi
-	if [[ ! "$duration" =~ ^[1-9][0-9]*[smhd]?$ ]]; then
-		echo "Invalid synora.syncTimeout: use a positive duration such as 6h" >&2
+	if [[ "$duration" != unlimited && ! "$duration" =~ ^[1-9][0-9]*[smhd]?$ ]]; then
+		echo "Invalid synora.syncTimeout: use a positive duration such as 6h or unlimited" >&2
 		return 2
 	fi
 	printf '%s\n' "$duration"
@@ -42,7 +42,11 @@ git_mirror_timeout() {
 git_mirror_transfer() {
 	local duration="$1"
 	shift
-	/usr/bin/timeout -s INT -k 30s "$duration" git "$@"
+	if [[ "$duration" == unlimited ]]; then
+		git "$@"
+	else
+		/usr/bin/timeout -s INT -k 30s "$duration" git "$@"
+	fi
 }
 
 git_mirror_init() {
@@ -68,7 +72,11 @@ git_mirror_update() {
 	git remote set-url origin "$upstream"
 	local ret=0 duration
 	duration=$(git_mirror_timeout "$repo_dir") || return $?
-	echo "Git fetch timeout: $duration (INT, then KILL after 30s)"
+	if [[ "$duration" == unlimited ]]; then
+		echo "Git fetch timeout: unlimited"
+	else
+		echo "Git fetch timeout: $duration (INT, then KILL after 30s)"
+	fi
 	# A detached GC is killed on container exit and can leave packed-refs locked.
 	git_mirror_transfer "$duration" -c gc.autoDetach=false -c maintenance.autoDetach=false remote update --prune || ret=$?
 	if [[ "$ret" -ne 0 ]]; then
