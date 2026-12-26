@@ -290,13 +290,13 @@ Docker 任务由 Docker 设置容器限额。HTTP Provider 在 Worker 进程内�
 |---|---|---|
 | `name` | `string` | worker 名字（默认用 token 名） |
 | `hostname` | `string` | 上报给 manager 的主机名（默认取系统 hostname） |
-| `manager` | `string` | manager URL |
+| `manager` | `string` | Manager HTTP(S) 地址，不能包含用户名、密码、查询参数或片段 |
 | `token` | `string` | API token |
 | `labels` | `string[]` | 标签（被 job 的 `worker`/`resources` 匹配） |
-| `max_concurrency` | `int` | 最大并发运行数 |
+| `max_concurrency` | `int` | 最大并发运行数，必须大于零，默认 8 |
 | `ca_cert` | `string` | 可选：校验 manager TLS 的 CA |
 | `log_dir` | `string` | 日志目录 |
-| `scripts_image` | `string` | git/script 使用的容器镜像，默认 `synora-scripts:latest` |
+| `scripts_image` | `string` | git/script 使用的容器镜像，默认 `ghcr.io/palvef/synora-scripts:latest` |
 
 ### 加固新增配置
 

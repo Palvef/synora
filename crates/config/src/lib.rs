@@ -7,12 +7,13 @@ mod loader;
 mod schema;
 
 pub use error::ConfigError;
-pub use jobfile::remove_job_block;
+pub use jobfile::{job_source, remove_job_block, remove_proxy, save_edit, JobSource};
 pub use loader::{
     validate_job_text, ApiConfig, ApiToken, CgroupConfig, CliOverrides, ConfigLoader, DaemonConfig,
     DbConfig, DbKind, EgressConfig, EgressGroupConfig, NotificationConfig, ProxyConfig,
     ProxyGroupConfig, ProxyKind, ResolvedConfig, StorageConfig, StorageKind, TlsConfig,
 };
+pub use schema::WorkerConfig;
 
 use std::path::PathBuf;
 

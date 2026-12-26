@@ -48,9 +48,74 @@ pub struct RootDoc {
     pub daemon: DaemonDoc,
     #[serde(default)]
     pub api: ApiDoc,
-    /// Named proxy, proxy-group, egress, storage, and worker sections.
+    pub worker: Option<WorkerConfig>,
+    /// Named proxy, proxy-group, egress and storage sections.
     #[serde(flatten)]
     pub extras: HashMap<String, toml::Value>,
+}
+
+/// Shared by the worker, config checks and the console.
+#[derive(Clone, Deserialize)]
+pub struct WorkerConfig {
+    pub name: Option<String>,
+    pub hostname: Option<String>,
+    pub manager: String,
+    pub token: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default = "default_worker_concurrency")]
+    pub max_concurrency: u32,
+    #[serde(default = "default_log_dir")]
+    pub log_dir: String,
+    pub ca_cert: Option<String>,
+    #[serde(default = "default_scripts_image")]
+    pub scripts_image: String,
+}
+
+impl std::fmt::Debug for WorkerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerConfig")
+            .field("name", &self.name)
+            .field("max_concurrency", &self.max_concurrency)
+            .finish_non_exhaustive()
+    }
+}
+
+fn default_worker_concurrency() -> u32 {
+    8
+}
+
+fn default_scripts_image() -> String {
+    "ghcr.io/palvef/synora-scripts:latest".into()
+}
+
+impl WorkerConfig {
+    pub(crate) fn validate(&mut self) -> Result<(), crate::ConfigError> {
+        let invalid = |message: &str| crate::ConfigError::new("<config>", 0, message);
+        if self.token.trim().is_empty() || self.token.contains(['\r', '\n']) {
+            return Err(invalid("[worker] requires a non-empty token"));
+        }
+        if self.max_concurrency == 0 {
+            return Err(invalid("[worker].max_concurrency must be positive"));
+        }
+        let valid = url::Url::parse(&self.manager).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
+        if !valid {
+            return Err(invalid(
+                "[worker].manager must be an HTTP(S) URL without credentials, query or fragment",
+            ));
+        }
+        if self.scripts_image.trim().is_empty() {
+            self.scripts_image = default_scripts_image();
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]

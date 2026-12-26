@@ -18,7 +18,8 @@ use config::{EgressConfig, EgressGroupConfig, ProxyConfig, ProxyGroupConfig, Pro
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+mod expose;
+pub use expose::{serve_auth_proxy, ProxyListeners};
 
 /// Default probe URL used for egress-IP detection; override via the
 /// `SYNORA_IP_PROBE_URL` environment variable.
@@ -236,23 +237,32 @@ impl NetRoute {
         result
     }
 
-    /// Probe ALL proxies concurrently (spawn per proxy, bounded). Returns
-    /// name → probe. Use the proxy's configured timeout.
-    pub async fn probe_all(&self) -> HashMap<String, ProxyProbe> {
-        let names: Vec<String> = self.proxies.keys().cloned().collect();
-        let sem = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
-        let me = Arc::new(self.clone());
+    pub fn last_probe(&self, name: &str) -> Option<ProxyProbe> {
+        self.probe_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    /// Probe the active routes in place so selection and the API observe
+    /// the same health, including when an earlier generation finishes late.
+    pub async fn probe_all(self: &Arc<Self>) -> HashMap<String, ProxyProbe> {
         let mut set = tokio::task::JoinSet::new();
-        for name in names {
-            let sem = Arc::clone(&sem);
-            let me = Arc::clone(&me);
+        let mut out = HashMap::new();
+        for name in self.proxies.keys() {
+            if set.len() == PROBE_CONCURRENCY {
+                if let Some(Ok((name, probe))) = set.join_next().await {
+                    out.insert(name, probe);
+                }
+            }
+            let route = self.clone();
+            let name = name.clone();
             set.spawn(async move {
-                let _permit = sem.acquire().await.ok();
-                let name = name.clone();
-                (name.clone(), me.probe(&name).await)
+                let result = route.probe(&name).await;
+                (name, result)
             });
         }
-        let mut out = HashMap::new();
         while let Some(joined) = set.join_next().await {
             if let Ok((name, probe)) = joined {
                 out.insert(name, probe);
@@ -430,36 +440,6 @@ impl NetRoute {
     }
 }
 
-// `probe_all` clones the route so spawned tasks can own it. Lock-poisoned
-// maps degrade to empty, which selection already treats as "unknown =
-// healthy".
-impl Clone for NetRoute {
-    fn clone(&self) -> Self {
-        NetRoute {
-            proxies: self.proxies.clone(),
-            proxy_groups: self.proxy_groups.clone(),
-            egresses: self.egresses.clone(),
-            egress_groups: self.egress_groups.clone(),
-            default_proxy: self.default_proxy.clone(),
-            probe_states: Mutex::new(
-                self.probe_states
-                    .lock()
-                    .map(|s| s.clone())
-                    .unwrap_or_default(),
-            ),
-            egress_health: Mutex::new(
-                self.egress_health
-                    .lock()
-                    .map(|s| s.clone())
-                    .unwrap_or_default(),
-            ),
-            rr: AtomicU64::new(self.rr.load(Ordering::Relaxed)),
-        }
-    }
-}
-
-/// Build the proxy env for a child process: HTTP_PROXY/HTTPS_PROXY/ALL_PROXY
-/// (+ NO_PROXY passthrough) from a Selection. `Direct` yields no entries.
 /// Common local proxy ports (CF One / WARP and typical local proxies).
 pub const WARP_PORTS: &[u16] = &[40000, 40001, 1080, 10808, 7890, 7891, 2080, 8899];
 
@@ -849,46 +829,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
-}
-
-/// Serve an HTTP proxy on `listen`, forwarding CONNECT and plain HTTP through
-/// an HTTP forward proxy or a local unauthenticated SOCKS endpoint `upstream`.
-/// HTTP upstream credentials are independent of the exposed listener's auth.
-/// Empty user/pass allows
-/// unauthenticated use (needed for rsync `RSYNC_PROXY=host:port`). Runs
-/// forever.
-pub async fn serve_auth_proxy(
-    listen: &str,
-    upstream: &str,
-    user: &str,
-    pass: &str,
-) -> Result<(), RouteError> {
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .map_err(|e| RouteError::Other(format!("auth proxy bind {listen}: {e}")))?;
-    tracing::info!("auth proxy listening on {listen}");
-    let expected = if user.is_empty() && pass.is_empty() {
-        String::new()
-    } else {
-        format!("Basic {}", base64_auth(user, pass))
-    };
-    // Apply backpressure before accepting another pair of sockets.
-    let slots = Arc::new(Semaphore::new(2048));
-    let upstream: Arc<str> = Arc::from(upstream);
-    let expected: Arc<str> = Arc::from(expected);
-    while let Ok(permit) = slots.clone().acquire_owned().await {
-        let Ok((client, _)) = listener.accept().await else {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            continue;
-        };
-        let upstream = upstream.clone();
-        let expected = expected.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let _ = serve_auth_proxy_conn(client, &upstream, &expected).await;
-        });
-    }
-    Ok(())
 }
 
 fn base64_auth(user: &str, pass: &str) -> String {
@@ -2043,7 +1983,10 @@ mod tests {
             vec![],
             vec![],
         );
+        let route = Arc::new(route);
         let probes = route.probe_all().await;
+        assert!(route.last_probe("a").unwrap().healthy);
+        assert!(!route.last_probe("b").unwrap().healthy);
         assert_eq!(probes.len(), 2);
         assert!(probes["a"].healthy);
         assert!(!probes["b"].healthy);

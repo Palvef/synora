@@ -5,17 +5,24 @@
 //! Data comes from the manager API; proxy registration appends to the local
 //! config file and hot-reloads the manager.
 
+mod editing;
+mod logs;
+mod navigation;
+mod view;
 use api::Client;
 use config::{CliOverrides, ConfigLoader};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use logs::render_logs;
+use navigation::{job_worker, position, Filter, Order};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Row, Table, TableState};
 use ratatui::Frame;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use view::*;
 
 type UiCompletion = Box<dyn FnOnce(&mut App) + Send>;
 
@@ -71,10 +78,16 @@ struct Snapshot {
     spec_fields: Vec<(String, String)>,
     proxies: Vec<serde_json::Value>,
     error: Option<String>,
+    loaded: bool,
+    worker_error: Option<String>,
+    proxy_error: Option<String>,
+    proxy_loaded: bool,
+    panel_error: Option<(Panel, String)>,
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy, Default)]
 enum Mode {
+    #[default]
     Jobs,
     Workers,
     Proxies,
@@ -87,9 +100,16 @@ enum Mode {
 
 /// Step-by-step input for adding a proxy (name → url → optional expose),
 /// creating a job (name → upstream → storage → schedule), or searching.
+#[derive(Default)]
 enum Input {
+    #[default]
     None,
     Search,
+    FindLog,
+    FindSetting,
+    Confirm(Confirmation),
+    Help(usize),
+    Run(Box<api::RunDTO>, usize),
     ProxyName,
     ProxyUrl {
         name: String,
@@ -151,7 +171,43 @@ enum PickKind {
     },
 }
 
+enum Confirmation {
+    Stop { name: String, run: Option<String> },
+    Delete(String),
+    Remove(String),
+    DiscardFile,
+    DiscardSpec,
+    Warp,
+}
+
+#[derive(Default)]
 struct App {
+    filter: Filter,
+    order: Order,
+    worker_filter: Option<String>,
+    previous_job: Option<String>,
+    worker_id: Option<String>,
+    proxy_id: Option<String>,
+    history_id: Option<String>,
+    history_state: TableState,
+    proxies_state: TableState,
+    page: usize,
+    log_source: Option<String>,
+    log_from: Mode,
+    log_wrap: bool,
+    log_width: usize,
+    log_x: usize,
+    log_paused: Option<Vec<String>>,
+    log_search: String,
+    input_cursor: usize,
+    spec_original: Option<serde_json::Value>,
+    spec_source: Option<config::JobSource>,
+    spec_origin: Mode,
+    file_original: Option<String>,
+    config_from: Mode,
+    match_index: usize,
+    reveal: bool,
+    overlay_limit: usize,
     mode: Mode,
     selected: usize,
     selected_name: Option<String>,
@@ -186,73 +242,11 @@ impl App {
         let mut jobs_state = TableState::default();
         jobs_state.select(Some(0));
         App {
-            mode: Mode::Jobs,
-            selected: 0,
-            selected_name: None,
-            log_offset: 0,
-            spec_field: 0,
-            edit_job: None,
             jobs_state,
-            workers_state: TableState::default(),
-            input: Input::None,
-            input_buf: String::new(),
             cfg_path,
-            notice: None,
-            action_pending: false,
-            search: String::new(),
-            config_files: Vec::new(),
-            config_idx: 0,
-            file_lines: Vec::new(),
-            cur_row: 0,
-            cur_col: 0,
-            dirty: false,
+            page: 1,
+            ..Default::default()
         }
-    }
-
-    fn selected_job<'a>(&self, snap: &'a Snapshot) -> Option<&'a api::JobDTO> {
-        snap.jobs.get(self.selected).filter(|j| {
-            self.search.is_empty() || j.name.to_lowercase().contains(&self.search.to_lowercase())
-        })
-    }
-
-    fn reconcile_selection(&mut self, snap: &Snapshot) {
-        let visible = self.visible_jobs(snap);
-        let job = self
-            .selected_name
-            .as_ref()
-            .and_then(|name| visible.iter().find(|j| &j.name == name).copied())
-            .or_else(|| visible.first().copied());
-        self.selected_name = job.map(|j| j.name.clone());
-        self.selected = job
-            .and_then(|j| snap.jobs.iter().position(|v| v.name == j.name))
-            .unwrap_or(usize::MAX);
-        self.jobs_state
-            .select(job.and_then(|j| visible.iter().position(|v| v.name == j.name)));
-    }
-
-    fn move_job(&mut self, snap: &Snapshot, down: bool) {
-        let visible = self.visible_jobs(snap);
-        if visible.is_empty() {
-            return;
-        }
-        let current = self.jobs_state.selected().unwrap_or(0);
-        let next = if down {
-            current.saturating_add(1).min(visible.len() - 1)
-        } else {
-            current.saturating_sub(1)
-        };
-        self.selected_name = Some(visible[next].name.clone());
-        self.log_offset = 0;
-        self.reconcile_selection(snap);
-    }
-
-    /// Jobs matching the search filter (all when the filter is empty).
-    fn visible_jobs<'a>(&self, snap: &'a Snapshot) -> Vec<&'a api::JobDTO> {
-        let needle = self.search.to_lowercase();
-        snap.jobs
-            .iter()
-            .filter(|j| needle.is_empty() || j.name.to_lowercase().contains(&needle))
-            .collect()
     }
 }
 
@@ -267,28 +261,40 @@ fn finish_file_save(
             .config_files
             .get(app.config_idx)
             .is_some_and(|current| current == path)
-        && app.file_lines.join("\n") + "\n" == content
     {
-        app.dirty = false;
+        app.file_original = Some(content.to_owned());
+        app.dirty = app.file_lines.join("\n") + "\n" != content;
     }
     app.notice = Some(result.unwrap_or_else(|e| format!("error: {e}")));
 }
 
-async fn bounded<T, E>(future: impl std::future::Future<Output = Result<T, E>>) -> Option<T> {
+async fn request<T>(
+    future: impl std::future::Future<Output = Result<T, api::ApiError>>,
+) -> Result<T, String> {
     tokio::time::timeout(Duration::from_secs(3), future)
         .await
-        .ok()?
-        .ok()
+        .map_err(|_| "manager request timed out".to_string())?
+        .map_err(|e| e.to_string())
 }
 
-async fn fetch(client: &Client, snap: &mut Snapshot) {
-    snap.error = None;
-    match tokio::join!(client.list_jobs(), client.list_workers()) {
-        (Ok(jobs), Ok(workers)) => {
-            snap.jobs = jobs;
-            snap.workers = workers;
+fn update_data<T: PartialEq>(
+    data: &mut T,
+    error: &mut Option<String>,
+    result: Result<T, String>,
+) -> bool {
+    match result {
+        Ok(value) => {
+            let changed = error.take().is_some() || *data != value;
+            if changed {
+                *data = value;
+            }
+            changed
         }
-        (Err(e), _) | (_, Err(e)) => snap.error = Some(e.to_string()),
+        Err(e) => {
+            let changed = error.as_ref() != Some(&e);
+            *error = Some(e);
+            changed
+        }
     }
 }
 
@@ -302,11 +308,11 @@ fn status_label(status: &str) -> String {
 
 fn status_color(status: &str) -> Color {
     match status.to_ascii_lowercase().as_str() {
-        "success" => Color::Green,
+        "success" | "online" => Color::Green,
         "success_with_warnings" => Color::Yellow,
-        "failed" | "lost" => Color::Red,
+        "failed" | "lost" | "offline" => Color::Red,
         "running" | "starting" | "syncing" | "retrying" => Color::Yellow,
-        "queued" => Color::Blue,
+        "queued" => Color::Cyan,
         "cancelled" | "cancelling" => Color::Magenta,
         _ => Color::Gray,
     }
@@ -326,480 +332,9 @@ fn fmt_ts(ts: Option<i64>) -> String {
 
 fn fmt_size(bytes: Option<i64>) -> String {
     match bytes {
-        Some(b) if b > 0 => synora_core::human_size(b as u64),
+        Some(b) if b >= 0 => synora_core::human_size(b as u64),
         _ => "-".into(),
     }
-}
-
-fn render_jobs(f: &mut Frame, app: &mut App, snap: &Snapshot, area: Rect) {
-    let header = Row::new(vec!["JOB", "STATUS", "SIZE", "NEXT RUN", "WORKER"])
-        .style(Style::default().add_modifier(Modifier::BOLD));
-    let visible = app.visible_jobs(snap);
-    let rows: Vec<Row> = visible
-        .iter()
-        .map(|j| {
-            // The worker column shows who ACTUALLY ran it last (a
-            // configured worker id / group, else the last run's worker).
-            let actual_worker = j
-                .last_run
-                .as_ref()
-                .and_then(|r| r.worker_id.clone())
-                .unwrap_or_else(|| j.worker.clone().unwrap_or_else(|| "auto".to_string()));
-            Row::new(vec![
-                j.name.clone(),
-                status_label(&j.status),
-                fmt_size(j.size_bytes),
-                fmt_ts(j.next_run),
-                actual_worker,
-            ])
-            .style(Style::default().fg(status_color(&j.status)))
-        })
-        .collect();
-    let title = if app.search.is_empty() {
-        " Jobs (F1) ".to_string()
-    } else {
-        format!(
-            " Jobs (F1) — filter: \"{}\" ({}/{}) ",
-            app.search,
-            visible.len(),
-            snap.jobs.len()
-        )
-    };
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Percentage(25),
-            Constraint::Percentage(15),
-            Constraint::Percentage(15),
-            Constraint::Percentage(25),
-            Constraint::Percentage(20),
-        ],
-    )
-    .header(header)
-    .block(Block::default().borders(Borders::ALL).title(title))
-    .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
-    .highlight_symbol("> ");
-    f.render_stateful_widget(table, area, &mut app.jobs_state);
-}
-
-/// Detail panel: selected job's last runs (Enter from the jobs table).
-fn render_job_detail(f: &mut Frame, app: &App, snap: &Snapshot, area: Rect) {
-    let Some(job) = app.selected_job(snap) else {
-        f.render_widget(
-            Paragraph::new("no job selected").block(Block::default().borders(Borders::ALL)),
-            area,
-        );
-        return;
-    };
-    let lines = vec![
-        Line::from(Span::styled(
-            format!(" {} — {} ", job.name, status_label(&job.status)),
-            Style::default()
-                .fg(status_color(&job.status))
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::raw(format!(
-            "  upstream:  {}",
-            job.upstream.clone().unwrap_or_else(|| "-".into())
-        ))),
-        Line::from(Span::raw(format!(
-            "  storage:   {}   (size {})",
-            job.storage_path,
-            fmt_size(job.size_bytes)
-        ))),
-        Line::from(Span::raw(format!(
-            "  next run:  {}   provider: {}   worker: {}",
-            fmt_ts(job.next_run),
-            job.provider,
-            job.worker.clone().unwrap_or_else(|| "auto".into())
-        ))),
-        Line::from(Span::raw("")),
-    ];
-    let header = Row::new(vec![
-        "RUN ID", "STATUS", "DURATION", "EXIT", "BYTES", "MESSAGE",
-    ])
-    .style(Style::default().add_modifier(Modifier::BOLD));
-    let history = if snap.history_job.as_deref() == Some(job.name.as_str()) {
-        &snap.history[..]
-    } else {
-        &[]
-    };
-    let rows: Vec<Row> = history
-        .iter()
-        .take(30)
-        .map(|r| {
-            let msg = r
-                .message
-                .clone()
-                .unwrap_or_default()
-                .chars()
-                .take(60)
-                .collect::<String>();
-            Row::new(vec![
-                r.id.chars().take(8).collect(),
-                status_label(&r.status),
-                r.duration_secs
-                    .map(|d| format!("{d}s"))
-                    .unwrap_or_else(|| "-".into()),
-                r.exit_code
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "-".into()),
-                fmt_size(r.bytes_transferred),
-                msg,
-            ])
-            .style(Style::default().fg(status_color(&r.status)))
-        })
-        .collect();
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Percentage(12),
-            Constraint::Percentage(12),
-            Constraint::Percentage(10),
-            Constraint::Percentage(8),
-            Constraint::Percentage(12),
-            Constraint::Percentage(46),
-        ],
-    )
-    .header(header)
-    .block(Block::default().borders(Borders::ALL).title(" Last runs "));
-    let chunks = Layout::vertical([
-        Constraint::Length(lines.len() as u16 + 1),
-        Constraint::Min(6),
-    ])
-    .split(area);
-    f.render_widget(Paragraph::new(lines), chunks[0]);
-    f.render_widget(table, chunks[1]);
-}
-
-fn render_workers(f: &mut Frame, app: &mut App, snap: &Snapshot, area: Rect) {
-    let header = Row::new(vec!["ID", "HOST", "STATUS", "RUNNING", "LABELS"])
-        .style(Style::default().add_modifier(Modifier::BOLD));
-    let rows: Vec<Row> = snap
-        .workers
-        .iter()
-        .map(|w| {
-            Row::new(vec![
-                w.id.clone(),
-                w.hostname.clone(),
-                w.status.clone(),
-                w.jobs_running.to_string(),
-                w.labels.join(","),
-            ])
-            .style(Style::default().fg(status_color(&w.status)))
-        })
-        .collect();
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Percentage(20),
-            Constraint::Percentage(20),
-            Constraint::Percentage(15),
-            Constraint::Percentage(10),
-            Constraint::Percentage(35),
-        ],
-    )
-    .header(header)
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Workers (F2) "),
-    )
-    .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
-    .highlight_symbol("> ");
-    f.render_stateful_widget(table, area, &mut app.workers_state);
-}
-
-fn render_proxies(f: &mut Frame, _app: &App, snap: &Snapshot, area: Rect) {
-    let header = Row::new(vec![
-        "NAME",
-        "TYPE",
-        "LATENCY",
-        "EGRESS IP",
-        "HEALTH",
-        "EXPOSE",
-    ])
-    .style(Style::default().add_modifier(Modifier::BOLD));
-    let rows: Vec<Row> = snap
-        .proxies
-        .iter()
-        .map(|p| {
-            let get = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or("-").to_string();
-            let latency = p
-                .get("latency_ms")
-                .and_then(|v| v.as_u64())
-                .map(|v| format!("{v}ms"))
-                .unwrap_or_else(|| "-".into());
-            let healthy = p.get("healthy").and_then(|v| v.as_bool()).unwrap_or(false);
-            Row::new(vec![
-                get("name"),
-                get("type"),
-                latency,
-                get("egress_ip"),
-                if healthy { "UP".into() } else { "DOWN".into() },
-                get("expose"),
-            ])
-            .style(Style::default().fg(if healthy {
-                Color::Green
-            } else {
-                Color::Red
-            }))
-        })
-        .collect();
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Percentage(16),
-            Constraint::Percentage(10),
-            Constraint::Percentage(12),
-            Constraint::Percentage(18),
-            Constraint::Percentage(10),
-            Constraint::Percentage(34),
-        ],
-    )
-    .header(header)
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Proxies (F3) — a add, w register CF One/WARP "),
-    );
-    f.render_widget(table, area);
-}
-
-fn render_logs(f: &mut Frame, app: &App, snap: &Snapshot, area: Rect) {
-    let job = app.selected_job(snap);
-    let title = job
-        .map(|j| {
-            format!(
-                " Logs: {} (F5) — chronological | PgUp/PgDn scroll, End live ",
-                j.name
-            )
-        })
-        .unwrap_or_else(|| " Logs (F5) ".to_string());
-    let lines = if job.map(|j| j.name.as_str()) == snap.log_job.as_deref() {
-        &snap.log_lines[..]
-    } else {
-        &[]
-    };
-    let height = usize::from(area.height.saturating_sub(2));
-    let offset = app.log_offset.min(lines.len().saturating_sub(height));
-    let end = lines.len().saturating_sub(offset);
-    let start = end.saturating_sub(height);
-    let items: Vec<ListItem> = lines[start..end]
-        .iter()
-        .map(|l| ListItem::new(Line::from(Span::raw(l.as_str()))))
-        .collect();
-    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
-    f.render_widget(list, area);
-}
-
-/// Structured job editor: every field with its current value (unset
-/// fields show their default), arrow keys select, Enter edits the value,
-/// S writes the whole job back and reloads.
-fn render_spec_edit(f: &mut Frame, app: &App, snap: &Snapshot, area: Rect) {
-    let job = app
-        .edit_job
-        .clone()
-        .or_else(|| snap.jobs.get(app.selected).map(|j| j.name.clone()))
-        .unwrap_or_default();
-    let items: Vec<ListItem> = snap
-        .spec_fields
-        .iter()
-        .enumerate()
-        .skip(
-            app.spec_field
-                .saturating_sub(area.height.saturating_sub(3) as usize),
-        )
-        .map(|(i, (k, v))| {
-            let mark = if i == app.spec_field { "> " } else { "  " };
-            ListItem::new(format!("{mark}{k:<22} {v}"))
-        })
-        .collect();
-    let title = format!(" Edit job: {job} — Enter change value, S save+reload, Esc back ");
-    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
-    f.render_widget(list, area);
-}
-
-/// Config editor: file list on the left, editable text on the right.
-fn render_config(f: &mut Frame, app: &App, area: Rect) {
-    let file_items: Vec<ListItem> = app
-        .config_files
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let mark = if i == app.config_idx { "> " } else { "  " };
-            ListItem::new(format!("{mark}{name}"))
-        })
-        .collect();
-    let files =
-        List::new(file_items).block(Block::default().borders(Borders::ALL).title(" Files "));
-    let lines: Vec<Line> = app
-        .file_lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            let prefix = if i == app.cur_row { "▌" } else { " " };
-            Line::from(Span::raw(format!("{prefix} {l}")))
-        })
-        .collect();
-    let body = Paragraph::new(lines)
-        .scroll((
-            app.cur_row
-                .saturating_sub(area.height.saturating_sub(3) as usize)
-                .min(u16::MAX as usize) as u16,
-            0,
-        ))
-        .block(Block::default().borders(Borders::ALL).title(
-            " Editor (F6) — arrows move, type to edit, Ctrl+S save, Tab switch file, Esc back ",
-        ));
-    let chunks =
-        Layout::horizontal([Constraint::Percentage(22), Constraint::Percentage(78)]).split(area);
-    f.render_widget(files, chunks[0]);
-    f.render_widget(body, chunks[1]);
-}
-
-/// The input overlay (add-proxy form).
-fn render_input(f: &mut Frame, app: &App) {
-    let (title, label, done) = match &app.input {
-        Input::None => return,
-        Input::Search => (" Search ", "keyword (empty = clear filter): ", ""),
-        Input::ProxyName => (" Add proxy ", "proxy name (e.g. cf-warp): ", ""),
-        Input::ProxyUrl { .. } => (" Add proxy ", "proxy url (http://… or socks5h://…): ", ""),
-        Input::ProxyExpose { .. } => (
-            " Add proxy ",
-            "expose address (optional, e.g. 192.0.2.10:4000): ",
-            "Enter = done",
-        ),
-        Input::JobName => (" New job ", "job name: ", ""),
-        Input::WorkerSelect { .. } => (
-            " Assign worker ",
-            "number of the worker above (Enter confirms): ",
-            "",
-        ),
-        Input::SpecValue { field, .. } => (" Edit field ", field.as_str(), ""),
-        Input::JobUpstream { .. } => (
-            " New job ",
-            "upstream (rsync://… / http://… / git url / path): ",
-            "",
-        ),
-        Input::JobStorage { .. } => (" New job ", "storage path: ", ""),
-        Input::Pick { title, .. } => (title.as_str(), "↑/↓ select, Enter confirm: ", ""),
-        Input::ListEdit { field, .. } => (
-            field.as_str(),
-            "↑/↓ item  a add  d delete  Enter add  Esc done: ",
-            "",
-        ),
-    };
-    let mut body = format!(
-        "{label}{}\n{done}   Esc cancel, Enter confirm",
-        app.input_buf
-    );
-    if let Input::WorkerSelect { candidates, .. } = &app.input {
-        for (i, w) in candidates.iter().enumerate() {
-            let mark = if i.to_string() == app.input_buf.trim() {
-                "> "
-            } else {
-                "  "
-            };
-            body.push_str(&format!("\n{mark}{i}: {w}"));
-        }
-    }
-    if let Input::Pick { options, idx, .. } = &app.input {
-        body.clear();
-        body.push_str("↑/↓ select, Enter confirm   Esc cancel\n");
-        for (i, (label, _)) in options.iter().enumerate() {
-            let mark = if i == *idx { "> " } else { "  " };
-            body.push_str(&format!("{mark}{label}\n"));
-        }
-    }
-    if let Input::ListEdit { items, idx, field } = &app.input {
-        body.clear();
-        body.push_str(&format!(
-            "{field}: extra flags (built-in rsync defaults stay). a/Enter add  d delete  Esc save\n"
-        ));
-        if items.is_empty() {
-            body.push_str("  (none — press a to add)\n");
-        }
-        for (i, item) in items.iter().enumerate() {
-            let mark = if i == *idx { "> " } else { "  " };
-            body.push_str(&format!("{mark}{item}\n"));
-        }
-    }
-    let height = 3 + body.lines().count() as u16;
-    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).split(f.area());
-    f.render_widget(Clear, chunks[1]);
-    f.render_widget(
-        Paragraph::new(body).block(Block::default().borders(Borders::ALL).title(title)),
-        chunks[1],
-    );
-}
-
-fn render(f: &mut Frame, app: &mut App, snap: &Snapshot) {
-    let chunks = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(0),
-        Constraint::Length(1),
-        Constraint::Length(2),
-    ])
-    .split(f.area());
-    f.render_widget(
-        Paragraph::new(format!(
-            " Synora | {} jobs | {} workers | {}",
-            snap.jobs.len(),
-            snap.workers.len(),
-            if snap.error.is_some() {
-                "refresh failed — cached data"
-            } else {
-                "auto refresh 2s"
-            }
-        ))
-        .style(Style::default().fg(Color::Cyan)),
-        chunks[0],
-    );
-    let area = chunks[1];
-    match app.mode {
-        Mode::Jobs => render_jobs(f, app, snap, area),
-        Mode::Workers => render_workers(f, app, snap, area),
-        Mode::Proxies => render_proxies(f, app, snap, area),
-        Mode::Logs => render_logs(f, app, snap, area),
-        Mode::JobDetail => render_job_detail(f, app, snap, area),
-        Mode::SpecEdit => render_spec_edit(f, app, snap, area),
-        Mode::Config => render_config(f, app, area),
-    }
-    let message = snap
-        .error
-        .as_deref()
-        .or(app.notice.as_deref())
-        .unwrap_or("");
-    f.render_widget(
-        Paragraph::new(message).style(Style::default().fg(if snap.error.is_some() {
-            Color::Red
-        } else {
-            Color::Cyan
-        })),
-        chunks[2],
-    );
-    let mode_hint = match app.mode {
-        Mode::Jobs => "↑/↓ select  Enter detail  r run  s stop  D delete  / search  n new-job",
-        Mode::JobDetail => "Esc back  r run  s stop  w assign worker  e edit config  D delete",
-        Mode::SpecEdit => "↑/↓ select  Enter edit  S save+reload  Esc back",
-        Mode::Workers => "↑/↓ select  d remove worker",
-        Mode::Proxies => "a add-proxy  w register CF-One/WARP  e edit config",
-        Mode::Config => "Ctrl+S save  Tab switch file  Esc back",
-        Mode::Logs => "↑/↓ select job  PgUp/PgDn scroll  End live",
-    };
-    f.render_widget(
-        Paragraph::new(format!(
-            "F1 Jobs  F2 Workers  F3 Proxies  F5 Logs  F6 Config  q/F10 quit\n{mode_hint}"
-        ))
-        .style(Style::default().fg(Color::DarkGray)),
-        chunks[3],
-    );
-    render_input(f, app);
 }
 
 fn detect_local_socks() -> Vec<u16> {
@@ -851,55 +386,45 @@ fn upsert_proxy_section(
     }
     let new_text = doc.to_string();
     if text != new_text {
-        std::fs::write(path, new_text).map_err(|e| format!("write {}: {e}", path.display()))?;
+        config::save_edit(path, path, &text, &new_text)?;
     }
     Ok(())
 }
 
 /// Append a `[[jobs]]` entry to the config file (TUI "new job" form).
 fn upsert_job_section(
-    path: &PathBuf,
+    path: &std::path::Path,
     name: &str,
     provider: &str,
     upstream: &str,
     storage: &str,
     schedule: &str,
 ) -> Result<(), String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let needle = format!("name = \"{name}\"");
-    if text.contains(&needle) {
-        return Err(format!("job `{name}` already exists in the config"));
-    }
-    // Schedule → config fields: cron / daily HH:MM / interval Nh / manual.
-    let schedule_line = if schedule.contains('*') || schedule.split_whitespace().count() == 5 {
-        format!("schedule = \"cron\"\ncron = \"{schedule}\"")
-    } else if schedule.starts_with("daily") {
-        let at = schedule.split_whitespace().nth(1).unwrap_or("03:00");
-        format!("schedule = \"daily\"\nat = \"{at}\"")
-    } else if schedule.starts_with("interval") {
-        let every = schedule.split_whitespace().nth(1).unwrap_or("6h");
-        format!("schedule = \"interval\"\nevery = \"{every}\"")
-    } else if schedule.starts_with("manual") {
-        "schedule = \"manual\"".to_string()
-    } else {
-        format!("schedule = \"cron\"\ncron = \"{schedule}\"")
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut candidate = serde_json::json!({"name":name,"provider":provider,"storage":storage});
+    let field = match provider {
+        "script" => "command",
+        "docker" => "image",
+        "http" => {
+            candidate["parser"] = "nginx".into();
+            "upstream"
+        }
+        _ => "upstream",
     };
-    let entry = format!(
-        "\n[[jobs]]\nname = \"{name}\"\n{schedule_line}\nprovider = \"{provider}\"\nupstream = \"{upstream}\"\nstorage = \"{storage}\"\n"
-    );
-    std::fs::write(path, format!("{text}{entry}"))
-        .map_err(|e| format!("write {}: {e}", path.display()))
+    candidate[field] = upstream.into();
+    set_json_field(&mut candidate, "schedule", schedule);
+    let entry = toml::to_string(&candidate).map_err(|_| "invalid job")?;
+    config::save_edit(path, path, &text, &format!("{text}\n[[jobs]]\n{entry}"))
 }
 
 /// Build the config editor file list: the main config, its include globs,
 /// and the worker config when present next to it.
 fn load_config_files(app: &mut App) {
     let mut files = if let Some(main) = &app.cfg_path {
-        match config_sources(main) {
+        match ConfigLoader::sources(main) {
             Ok(files) => files,
             Err(e) => {
-                app.notice = Some(e);
+                app.notice = Some(e.to_string());
                 vec![main.clone()]
             }
         }
@@ -915,86 +440,43 @@ fn load_config_files(app: &mut App) {
     {
         files.push(worker);
     }
-    files.sort();
-    files.dedup();
+    let mut seen = std::collections::HashSet::new();
+    files.retain(|path| seen.insert(path.clone()));
     app.config_files = files;
     app.config_idx = 0;
     load_config_file(app);
 }
 
 fn load_config_file(app: &mut App) {
-    app.file_lines = app
-        .config_files
-        .get(app.config_idx)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|t| t.lines().map(String::from).collect())
-        .unwrap_or_default();
-    if app.file_lines.is_empty() {
-        app.file_lines.push(String::new());
-    }
+    app.reveal = false;
+    app.file_original = None;
+    app.file_lines.clear();
     app.cur_row = 0;
     app.cur_col = 0;
     app.dirty = false;
+    let Some(path) = app.config_files.get(app.config_idx) else {
+        return;
+    };
+    match std::fs::read_to_string(path) {
+        Ok(content) => {
+            app.file_lines = content.lines().map(str::to_owned).collect();
+            if app.file_lines.is_empty() {
+                app.file_lines.push(String::new());
+            }
+            app.file_original = Some(content);
+        }
+        Err(e) => app.notice = Some(format!("error: cannot read {} ({e})", path.display())),
+    }
 }
 
-/// Set the `worker` field of an existing job in its config file.
-fn upsert_job_worker(
-    config_path: &std::path::Path,
-    job_name: &str,
-    worker: &str,
-) -> Result<(), String> {
-    let dir = config_path.parent().unwrap_or(std::path::Path::new("."));
-    let mut done = false;
-    for entry in glob::glob(&format!("{}/**/*.toml", dir.display()))
-        .map_err(|e| e.to_string())?
-        .flatten()
-    {
-        let text = std::fs::read_to_string(&entry).map_err(|e| e.to_string())?;
-        if !text.contains(&format!("name = \"{job_name}\"")) {
-            continue;
-        }
-        let mut out = String::new();
-        let mut in_job = false;
-        let mut handled = false;
-        for line in text.lines() {
-            if line.trim() == "[[jobs]]" {
-                in_job = true;
-            } else if in_job && line.trim().starts_with("name =") {
-                in_job = line.contains(job_name);
-            }
-            if in_job
-                && !handled
-                && (line.trim().starts_with("worker =") || line.trim() == "enabled")
-            {
-                // Replace an existing worker line; keep enabled as anchor.
-            }
-            if in_job && !handled && line.trim().starts_with("worker =") {
-                out.push_str(&format!("worker = \"{worker}\"\n"));
-                handled = true;
-                continue;
-            }
-            out.push_str(line);
-            out.push('\n');
-        }
-        if !handled {
-            // No worker line: insert right after the name line.
-            let name_line = format!("name = \"{job_name}\"\n");
-            let pos = out.find(&name_line).map(|i| i + name_line.len());
-            if let Some(pos) = pos {
-                out.insert_str(pos, &format!("worker = \"{worker}\"\n"));
-                handled = true;
-            }
-        }
-        if handled {
-            std::fs::write(&entry, out).map_err(|e| e.to_string())?;
-            done = true;
-        }
-    }
-    if done {
-        Ok(())
+fn upsert_job_worker(root: &std::path::Path, name: &str, worker: &str) -> Result<(), String> {
+    let mut job = config::job_source(root, name)?.ok_or("job not found in active configuration")?;
+    if worker.is_empty() {
+        job.table_mut()?.remove("worker");
     } else {
-        Err(format!("job `{job_name}` not found in any config file"))
+        job.table_mut()?["worker"] = toml_edit::value(worker);
     }
+    job.save(root)
 }
 
 /// Flatten a JobSpec JSON into (field, value) rows for the structured
@@ -1315,53 +797,7 @@ fn flatten_spec(json: &serde_json::Value) -> Vec<(String, String)> {
     out
 }
 
-/// Rewrite a job's whole [[jobs]] block from its spec JSON (the
-/// structured editor's save path). Nested tables (hooks/safety/snapshot/
-/// verify) render as [jobs.xxx] subtables.
-fn config_sources(path: &std::path::Path) -> Result<Vec<PathBuf>, String> {
-    let mut pending = vec![(path.to_path_buf(), 0usize)];
-    let mut seen = std::collections::HashSet::new();
-    let mut sources = Vec::new();
-    while let Some((path, depth)) = pending.pop() {
-        if depth > 32 || sources.len() >= 1024 {
-            return Err("configuration include limit exceeded".into());
-        }
-        let path = path.canonicalize().map_err(|e| e.to_string())?;
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let doc = text
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| "invalid TOML in config source".to_string())?;
-        let patterns: Vec<&str> = match doc.get("include") {
-            Some(item) if item.is_str() => item.as_str().into_iter().collect(),
-            Some(item) => item
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-                .unwrap_or_default(),
-            None => Vec::new(),
-        };
-        for pattern in patterns {
-            if pattern.contains("${") {
-                return Err("edit configuration with variable-based includes through F6".into());
-            }
-            let full = path
-                .parent()
-                .unwrap_or(std::path::Path::new("."))
-                .join(pattern);
-            for entry in glob::glob(&full.to_string_lossy())
-                .map_err(|e| e.to_string())?
-                .take(1025)
-            {
-                pending.push((entry.map_err(|e| e.to_string())?, depth + 1));
-            }
-        }
-        sources.push(path);
-    }
-    Ok(sources)
-}
-
+#[cfg(test)]
 fn without_nulls(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => serde_json::Value::Object(
@@ -1377,92 +813,116 @@ fn without_nulls(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn order_tables(table: &mut toml_edit::Table, position: &mut usize) {
-    table.set_position(*position);
-    *position += 1;
-    for (_, item) in table.iter_mut() {
-        match item {
-            toml_edit::Item::Table(child) => order_tables(child, position),
-            toml_edit::Item::ArrayOfTables(tables) => {
-                for child in tables.iter_mut() {
-                    order_tables(child, position);
-                }
+/// Only change edited keys in the original source. The API includes resolved
+/// defaults and secrets; neither belongs in place of a literal environment reference.
+fn apply_changes(
+    table: &mut dyn toml_edit::TableLike,
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> Result<(), String> {
+    let fields = after.as_object().ok_or("expected an object")?;
+    for (key, value) in fields {
+        if key == "name" || before.get(key) == Some(value) {
+            continue;
+        }
+        if value.is_null() {
+            table.remove(key);
+            continue;
+        }
+        if value.is_object() {
+            if !table.contains_key(key) {
+                table.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
             }
-            _ => {}
+            let inner = table
+                .get_mut(key)
+                .and_then(|v| v.as_table_like_mut())
+                .ok_or("field is not a TOML table")?;
+            apply_changes(inner, &before[key], value)?;
+        } else {
+            let encoded = toml::to_string(&serde_json::json!({"v":value}))
+                .map_err(|_| "invalid field value")?;
+            let mut doc = encoded
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|_| "cannot serialize value")?;
+            let mut next = doc.remove("v").ok_or("missing field")?;
+            if let (Some(existing), Some(updated)) = (
+                table.get(key).and_then(|v| v.as_value()),
+                next.as_value_mut(),
+            ) {
+                *updated.decor_mut() = existing.decor().clone();
+            }
+            table.insert(key, next);
         }
     }
+    Ok(())
 }
 
+fn job_editor(
+    path: &std::path::Path,
+    name: &str,
+    mut defaults: serde_json::Value,
+) -> Result<(config::JobSource, serde_json::Value), String> {
+    let mut source =
+        config::job_source(path, name)?.ok_or("job missing from local configuration")?;
+    let mut doc = toml_edit::DocumentMut::new();
+    *doc.as_table_mut() = source.table_mut()?.clone();
+    let original =
+        toml::from_str::<serde_json::Value>(&doc.to_string()).map_err(|_| "invalid job source")?;
+    if let (Some(dst), Some(src)) = (defaults.as_object_mut(), original.as_object()) {
+        dst.extend(src.clone());
+    }
+    Ok((source, defaults))
+}
+
+fn save_spec(
+    path: &std::path::Path,
+    mut source: config::JobSource,
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> Result<(), String> {
+    apply_changes(source.table_mut()?, before, after)?;
+    source.reorder_tables();
+    source.save(path)
+}
+
+#[cfg(test)]
 fn upsert_job_block(
-    config_path: &std::path::Path,
-    job_name: &str,
+    path: &std::path::Path,
+    name: &str,
     json: &serde_json::Value,
 ) -> Result<(), String> {
-    let mut clean = without_nulls(json);
-    clean["name"] = serde_json::Value::String(job_name.to_string());
-    let serialized = toml::to_string(&clean).map_err(|e| e.to_string())?;
-    config::validate_job_text(&serialized).map_err(|e| e.to_string())?;
-    let replacement = serialized
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| "invalid edited job".to_string())?;
-    let mut updates = Vec::new();
-    for path in config_sources(config_path)? {
-        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let mut doc = text
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| "invalid TOML".to_string())?;
-        let mut found = false;
-        if doc.get("name").and_then(|v| v.as_str()) == Some(job_name)
-            && doc.get("provider").is_some()
-        {
-            *doc.as_table_mut() = replacement.as_table().clone();
-            found = true;
-        } else if let Some(jobs) = doc.get_mut("jobs").and_then(|v| v.as_array_of_tables_mut()) {
-            for job in jobs.iter_mut() {
-                if job.get("name").and_then(|v| v.as_str()) == Some(job_name) {
-                    if found {
-                        return Err("duplicate job definitions; edit aborted".into());
-                    }
-                    *job = replacement.as_table().clone();
-                    found = true;
-                }
-            }
-        }
-        if found {
-            order_tables(doc.as_table_mut(), &mut 0);
-            updates.push((path, doc.to_string()));
-        }
-    }
-    if updates.len() != 1 {
-        return Err(format!(
-            "expected one config definition of `{job_name}`, found {}",
-            updates.len()
-        ));
-    }
-    let (path, text) = updates.remove(0);
-    let temp = path.with_extension(format!("tmp-{}", synora_core::RunId::new()));
-    let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-    use std::io::Write;
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.set_permissions(metadata.permissions())?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&temp, &path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temp);
-    }
-    result.map_err(|e| e.to_string())
+    let (source, before) = job_editor(path, name, serde_json::json!({}))?;
+    save_spec(path, source, &before, &without_nulls(json))
 }
 
 /// Set a top-level field of the spec JSON, guessing the value type from
 /// the current value (numbers stay numbers, arrays parse as arrays of
 /// strings, booleans stay booleans; everything else is a string).
 fn set_json_field(json: &mut serde_json::Value, field: &str, value: &str) {
+    if field == "schedule" {
+        let (kind, parameter) = value.split_once(' ').unwrap_or((value, ""));
+        if let Some(obj) = json.as_object_mut() {
+            for key in ["every", "at", "cron", "weekday"] {
+                if obj.contains_key(key) {
+                    obj.insert(key.into(), serde_json::Value::Null);
+                }
+            }
+            obj.insert("schedule".into(), kind.into());
+            match kind {
+                "interval" => {
+                    obj.insert("every".into(), parameter.into());
+                }
+                "daily" => {
+                    obj.insert("at".into(), parameter.into());
+                }
+                "cron" => {
+                    obj.insert("cron".into(), parameter.into());
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
     if let Some((parent, child)) = field.split_once('.') {
         if let Some(nested) = json.get_mut(parent) {
             set_json_field(nested, child, value);
@@ -1536,7 +996,7 @@ fn schedule_options() -> Vec<(String, String)> {
 
 fn pick_options_for_field(field: &str, snap: &Snapshot) -> Option<Vec<(String, String)>> {
     match field {
-        "enabled" => Some(vec![
+        "enabled" | "warn_on_forbidden_files" => Some(vec![
             ("true".into(), "true".into()),
             ("false".into(), "false".into()),
         ]),
@@ -1546,10 +1006,17 @@ fn pick_options_for_field(field: &str, snap: &Snapshot) -> Option<Vec<(String, S
             ("any".into(), "any".into()),
         ]),
         "parser" => Some(
-            ["nginx", "apache", "caddy", "s3", "debian"]
-                .into_iter()
-                .map(|s| (s.to_string(), s.to_string()))
-                .collect(),
+            [
+                "nginx",
+                "apache",
+                "caddy",
+                "s3",
+                "directory-listing",
+                "fallback",
+            ]
+            .into_iter()
+            .map(|s| (s.to_string(), s.to_string()))
+            .collect(),
         ),
         "provider" => Some(provider_options()),
         "schedule" => Some(schedule_options()),
@@ -1631,10 +1098,7 @@ async fn register_cf_warp(client: &Client, cfg_path: &Option<PathBuf>) -> Result
         &format!("socks5h://127.0.0.1:{port}"),
         None,
     )?;
-    let applied = client.reload().await.map_err(|e| e.to_string())?;
-    Ok(format!(
-        "registered cf-warp at socks5h://127.0.0.1:{port} (reload applied {applied} job(s))"
-    ))
+    reload_saved(client).await
 }
 
 fn char_byte(line: &str, column: usize) -> usize {
@@ -1647,12 +1111,14 @@ fn char_byte(line: &str, column: usize) -> usize {
 struct TerminalRestore;
 impl Drop for TerminalRestore {
     fn drop(&mut self) {
+        let _ = crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste);
         ratatui::restore();
     }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 enum Panel {
+    Proxies,
     Logs(String),
     Detail(String),
 }
@@ -1680,30 +1146,69 @@ impl Snapshot {
     }
 }
 
+impl App {
+    fn panel(&self) -> Option<Panel> {
+        match self.mode {
+            Mode::Logs if self.log_paused.is_none() => self.selected_name.clone().map(Panel::Logs),
+            Mode::JobDetail => self.selected_name.clone().map(Panel::Detail),
+            Mode::Proxies | Mode::SpecEdit => Some(Panel::Proxies),
+            _ => None,
+        }
+    }
+}
+
+impl Snapshot {
+    fn panel_failure(&self, desired: &Panel) -> Option<&str> {
+        self.panel_error
+            .as_ref()
+            .filter(|(panel, _)| panel == desired)
+            .map(|(_, e)| e.as_str())
+    }
+}
+
 async fn refresh_panel(client: &Client, snap: &Mutex<Snapshot>, panel: &Panel) {
-    match panel {
-        Panel::Logs(job) => {
-            if let Some(log) = bounded(client.job_logs(job, 200)).await {
-                let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
-                if current.log_job.as_ref() != Some(job)
-                    || !current.log_lines.iter().map(String::as_str).eq(log.lines())
-                {
-                    current.log_job = Some(job.clone());
-                    current.log_lines = log.lines().map(String::from).collect();
-                    current.revision = current.revision.wrapping_add(1);
-                }
+    let result = match panel {
+        Panel::Proxies => {
+            let proxies = request(client.list_proxies())
+                .await
+                .and_then(|mut response| match response["proxies"].take() {
+                    serde_json::Value::Array(items) => Ok(items),
+                    _ => Err("invalid proxy response".into()),
+                });
+            let mut guard = snap.lock().unwrap_or_else(|e| e.into_inner());
+            let current = &mut *guard;
+            if update_data(&mut current.proxies, &mut current.proxy_error, proxies)
+                || !current.proxy_loaded
+            {
+                current.proxy_loaded = true;
+                current.revision = current.revision.wrapping_add(1);
             }
+            return;
         }
-        Panel::Detail(job) => {
-            if let Some(history) = bounded(client.job_history(job)).await {
-                let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
-                if current.history_job.as_ref() != Some(job) || current.history != history {
-                    current.history_job = Some(job.clone());
-                    current.history = history;
-                    current.revision = current.revision.wrapping_add(1);
-                }
+        Panel::Logs(job) => request(client.job_logs(job, 200)).await.map(|log| {
+            let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
+            if current.log_job.as_ref() != Some(job)
+                || !current.log_lines.iter().map(String::as_str).eq(log.lines())
+            {
+                current.log_job = Some(job.clone());
+                current.log_lines = log.lines().map(String::from).collect();
+                current.revision = current.revision.wrapping_add(1);
             }
-        }
+        }),
+        Panel::Detail(job) => request(client.job_history(job)).await.map(|history| {
+            let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
+            if current.history_job.as_ref() != Some(job) || current.history != history {
+                current.history_job = Some(job.clone());
+                current.history = history;
+                current.revision = current.revision.wrapping_add(1);
+            }
+        }),
+    };
+    let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
+    let error = result.err().map(|e| (panel.clone(), e));
+    if current.panel_error != error {
+        current.panel_error = error;
+        current.revision = current.revision.wrapping_add(1);
     }
 }
 
@@ -1712,7 +1217,6 @@ pub fn run(
     manager: Option<String>,
     token: Option<String>,
 ) -> Result<(), String> {
-    let local_config = manager.is_none();
     let connection = resolve_creds(config, manager, token)?;
     let cfg_path = connection.editable_config;
     let client = match connection.ca_cert {
@@ -1733,60 +1237,29 @@ pub fn run(
     let snap = Arc::new(Mutex::new(Snapshot::default()));
     let (action_tx, action_rx) = std::sync::mpsc::channel::<UiCompletion>();
 
+    let refresh = Arc::new(tokio::sync::Notify::new());
     {
+        let refresh = refresh.clone();
         let snap = snap.clone();
         let client = client.clone();
         rt.spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(2));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tick.tick().await;
-                let mut fetched = Snapshot::default();
-                match tokio::time::timeout(Duration::from_secs(3), fetch(&client, &mut fetched))
-                    .await
+                let (jobs, workers) =
+                    tokio::join!(request(client.list_jobs()), request(client.list_workers()));
                 {
-                    Ok(()) => {
-                        let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
-                        if current.error != fetched.error
-                            || (fetched.error.is_none()
-                                && (current.jobs != fetched.jobs
-                                    || current.workers != fetched.workers))
-                        {
-                            if fetched.error.is_none() {
-                                current.jobs = fetched.jobs;
-                                current.workers = fetched.workers;
-                            }
-                            current.error = fetched.error;
-                            current.revision = current.revision.wrapping_add(1);
-                        }
-                    }
-                    Err(_) => {
-                        let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
-                        current.error = Some("manager refresh timed out".into());
+                    let mut guard = snap.lock().unwrap_or_else(|e| e.into_inner());
+                    let current = &mut *guard;
+                    let jobs_changed = update_data(&mut current.jobs, &mut current.error, jobs);
+                    let workers_changed =
+                        update_data(&mut current.workers, &mut current.worker_error, workers);
+                    if jobs_changed || workers_changed || !current.loaded {
+                        current.loaded = true;
                         current.revision = current.revision.wrapping_add(1);
                     }
                 }
-            }
-        });
-    }
-    {
-        let snap = snap.clone();
-        let client = client.clone();
-        rt.spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(10));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                if let Ok(Ok(proxies)) =
-                    tokio::time::timeout(Duration::from_secs(3), client.list_proxies()).await
-                {
-                    let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(proxies) = proxies["proxies"].as_array() {
-                        if current.proxies != *proxies {
-                            current.proxies.clone_from(proxies);
-                            current.revision = current.revision.wrapping_add(1);
-                        }
-                    }
+                tokio::select! {
+                    _=refresh.notified()=>{},
+                    _=tokio::time::sleep(Duration::from_secs(2))=>{},
                 }
             }
         });
@@ -1809,7 +1282,7 @@ pub fn run(
                     Some(()) = async {
                         let panel = selected.as_ref()?;
                         refresh_panel(&client, &snap, panel).await;
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        tokio::time::sleep(Duration::from_secs(if *panel == Panel::Proxies {10} else {2})).await;
                         Some(())
                     } => {}
                 }
@@ -1818,40 +1291,21 @@ pub fn run(
     }
 
     let mut app = App::new(cfg_path);
-    // Discover a new local WARP installation only. Opening the console must
-    // never replace an existing route (including one defined by an include).
-    if let Some(cfg) = app.cfg_path.clone().filter(|_| local_config) {
-        let client = client.clone();
-        rt.spawn(async move {
-            let configured = std::fs::read_to_string(&cfg)
-                .ok()
-                .and_then(|s| s.parse::<toml::Value>().ok())
-                .is_none_or(|doc| doc.get("proxy").and_then(|p| p.get("cf-warp")).is_some());
-            if configured {
-                return;
-            }
-            if let Some(routes) = bounded(client.list_proxies()).await {
-                if routes["proxies"]
-                    .as_array()
-                    .is_some_and(|list| !list.iter().any(|p| p["name"] == "cf-warp"))
-                {
-                    let _ = register_cf_warp(&client, &Some(cfg)).await;
-                }
-            }
-        });
-    }
-
     let mut terminal = ratatui::try_init().map_err(|e| {
         format!(
             "cannot initialize the terminal ({e}). Is TERM set? The TUI needs a real terminal — try `export TERM=xterm-256color` and avoid dumb terminals."
         )
     })?;
     let _restore = TerminalRestore;
+    crossterm::execute!(std::io::stdout(), event::EnableBracketedPaste)
+        .map_err(|e| e.to_string())?;
     let mut redraw = true;
     let mut snap_view = Snapshot::default();
     loop {
         for complete in action_rx.try_iter() {
             complete(&mut app);
+            refresh.notify_one();
+            panel_tx.send_modify(|_| {});
             redraw = true;
         }
         if let Ok(current) = snap.try_lock() {
@@ -1865,11 +1319,7 @@ pub fn run(
                 app.selected_name = Some(name.clone());
             }
             app.reconcile_selection(&snap_view);
-            let panel = match app.mode {
-                Mode::Logs => app.selected_name.clone().map(Panel::Logs),
-                Mode::JobDetail => app.selected_name.clone().map(Panel::Detail),
-                _ => None,
-            };
+            let panel = app.panel();
             panel_tx.send_if_modified(|previous| {
                 if *previous == panel {
                     return false;
@@ -1886,15 +1336,94 @@ pub fn run(
             continue;
         }
         let ev = event::read().map_err(|e| e.to_string())?;
+        if let Event::Paste(text) = ev {
+            app.paste(&text);
+            redraw = true;
+            continue;
+        }
         let Event::Key(key) = ev else {
             redraw |= matches!(ev, Event::Resize(_, _));
             continue;
         };
-        if key.kind != KeyEventKind::Press {
+        if key.kind == KeyEventKind::Release {
             continue;
         }
 
         redraw = true;
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if !app.action_pending {
+            app.notice = None;
+        }
+        if control
+            && key.code == KeyCode::Char('t')
+            && (matches!(app.mode, Mode::Config | Mode::SpecEdit)
+                || matches!(app.input, Input::ProxyUrl { .. }))
+        {
+            app.reveal = !app.reveal;
+            continue;
+        }
+        if let Input::Help(scroll) | Input::Run(_, scroll) = &mut app.input {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?' | 'q') => app.input = Input::None,
+                _ => {
+                    *scroll = position(key.code, *scroll, app.overlay_limit + 1, app.page)
+                        .unwrap_or(*scroll)
+                }
+            }
+            continue;
+        }
+        if matches!(app.input, Input::Confirm(_)) {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('n' | 'N' | 'q')) {
+                app.input = Input::None;
+            }
+            if key.code != KeyCode::Char('y') || key.kind == KeyEventKind::Repeat || control {
+                continue;
+            }
+            let Input::Confirm(action) = std::mem::take(&mut app.input) else {
+                continue;
+            };
+            match action {
+                Confirmation::DiscardFile => app.back(),
+                Confirmation::DiscardSpec => {
+                    snap.lock().unwrap_or_else(|e| e.into_inner()).close_spec();
+                    app.back();
+                }
+                action => {
+                    if !action.still_valid(&snap_view) {
+                        app.notice = Some(
+                            "Target changed or unavailable. Check it before confirming again."
+                                .into(),
+                        );
+                        continue;
+                    }
+                    let client = client.clone();
+                    let cfg = app.cfg_path.clone();
+                    let deleted = if let Confirmation::Delete(name) = &action {
+                        Some(name.clone())
+                    } else {
+                        None
+                    };
+                    start_action(
+                        &rt,
+                        &mut app,
+                        &action_tx,
+                        async move { action.submit(&client, &cfg).await },
+                        move |app, result| {
+                            if result.is_ok()
+                                && deleted.is_some()
+                                && deleted == app.selected_name
+                                && app.mode == Mode::JobDetail
+                            {
+                                app.mode = Mode::Jobs;
+                            }
+                            app.notice = Some(result.unwrap_or_else(|e| format!("error: {e}")));
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+
         // Input overlay first: characters fill the buffer, Enter advances.
         match &mut app.input {
             Input::None => {}
@@ -1930,6 +1459,15 @@ pub fn run(
                         }
                     }
                     KeyCode::Char('a') | KeyCode::Enter => {
+                        // Preserve removals when adding another item before closing the list.
+                        {
+                            let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(json) = current.spec_json.as_mut() {
+                                set_json_array(json, &field, items.clone());
+                                current.spec_fields = flatten_spec(json);
+                                current.revision = current.revision.wrapping_add(1);
+                            }
+                        }
                         let options = if field == "options" {
                             rsync_extra_options()
                         } else if field == "exclude" {
@@ -1958,18 +1496,57 @@ pub fn run(
             _ => {
                 match key.code {
                     KeyCode::Esc => {
-                        app.input = Input::None;
-                        app.input_buf.clear();
-                    }
-                    KeyCode::Backspace => {
-                        app.input_buf.pop();
+                        if matches!(app.input, Input::Search) {
+                            app.selected_name = app.previous_job.take();
+                        }
+                        app.reveal = false;
+                        app.input_text(Input::None, String::new());
                     }
                     KeyCode::Enter => {
+                        if app.input_buf.trim().is_empty()
+                            && matches!(
+                                app.input,
+                                Input::ProxyName
+                                    | Input::ProxyUrl { .. }
+                                    | Input::JobName
+                                    | Input::JobUpstream { .. }
+                                    | Input::JobStorage { .. }
+                            )
+                        {
+                            app.notice = Some("A value is required.".into());
+                            continue;
+                        }
+                        let choice = if matches!(app.input, Input::FindSetting) {
+                            app.matches_in_editor(&snap_view)
+                                .get(app.match_index)
+                                .copied()
+                        } else {
+                            None
+                        };
                         let buf = std::mem::take(&mut app.input_buf);
+                        app.input_cursor = 0;
                         match std::mem::replace(&mut app.input, Input::None) {
                             Input::Search => {
                                 app.search = buf.trim().to_string();
+                                app.previous_job = None;
                             }
+                            Input::FindSetting => {
+                                if let Some(i) = choice {
+                                    if app.mode == Mode::SpecEdit {
+                                        app.spec_field = i;
+                                    } else {
+                                        app.switch_file(i);
+                                    }
+                                } else {
+                                    app.notice = Some("No matches.".into());
+                                }
+                            }
+                            Input::FindLog => {
+                                app.log_search = buf.trim().to_string();
+                                app.log_offset = 0;
+                                app.log_x = 0;
+                            }
+                            Input::Help(_) | Input::Run(..) | Input::Confirm(_) => {}
                             Input::SpecValue { field } => {
                                 // Merge into the snapshot spec JSON (saved
                                 // via S in the SpecEdit view).
@@ -2003,9 +1580,13 @@ pub fn run(
                                 app.mode = Mode::SpecEdit;
                             }
                             Input::WorkerSelect { job, candidates } => {
-                                let sel = buf.trim().parse::<usize>().unwrap_or(0);
-                                let worker = candidates.get(sel).cloned().unwrap_or_default();
-                                if !worker.is_empty() {
+                                let sel = buf.trim().parse::<usize>().unwrap_or(usize::MAX);
+                                if let Some(worker) = candidates.get(sel).cloned() {
+                                    let worker = if worker == "(auto)" {
+                                        String::new()
+                                    } else {
+                                        worker
+                                    };
                                     let cfg = app.cfg_path.clone();
                                     let client = client.clone();
                                     let job2 = job.clone();
@@ -2019,9 +1600,7 @@ pub fn run(
                                                     .to_string(),
                                             )?;
                                             upsert_job_worker(&path, &job2, &worker)?;
-                                            let applied =
-                                                client.reload().await.map_err(|e| e.to_string())?;
-                                            Ok::<String, String>(format!("job `{job2}` pinned to worker `{worker}`, reload applied {applied} job(s)"))
+                                            reload_saved(&client).await
                                         },
                                         move |app, result| {
                                             app.notice = Some(match result {
@@ -2036,6 +1615,7 @@ pub fn run(
                                 app.input = Input::ProxyUrl { name: buf };
                             }
                             Input::ProxyUrl { name } => {
+                                app.reveal = false;
                                 app.input = Input::ProxyExpose { name, url: buf };
                             }
                             Input::ProxyExpose { name, url } => {
@@ -2067,11 +1647,7 @@ pub fn run(
                                             &url,
                                             expose.as_deref(),
                                         )?;
-                                        let applied =
-                                            client.reload().await.map_err(|e| e.to_string())?;
-                                        Ok::<String, String>(format!(
-                                            "proxy `{name}` added, reload applied {applied} job(s)"
-                                        ))
+                                        reload_saved(&client).await
                                     },
                                     move |app, result| {
                                         app.notice = match result {
@@ -2146,11 +1722,7 @@ pub fn run(
                                                     &path, &name, &provider, &upstream, &storage,
                                                     &schedule,
                                                 )?;
-                                                let applied = client
-                                                    .reload()
-                                                    .await
-                                                    .map_err(|e| e.to_string())?;
-                                                Ok::<String, String>(format!("job `{name}` created ({provider}, schedule {schedule}), reload applied {applied} job(s)"))
+                                                reload_saved(&client).await
                                             },
                                             move |app, result| {
                                                 app.notice = match result {
@@ -2161,6 +1733,13 @@ pub fn run(
                                         );
                                     }
                                     PickKind::SpecField { field } => {
+                                        if snap_view
+                                            .spec_fields
+                                            .iter()
+                                            .any(|(key, old)| key == &field && old == &value)
+                                        {
+                                            continue;
+                                        }
                                         {
                                             let mut s =
                                                 snap.lock().unwrap_or_else(|e| e.into_inner());
@@ -2182,6 +1761,7 @@ pub fn run(
                                             app.input = Input::SpecValue {
                                                 field: format!("{field}[]"),
                                             };
+                                            app.input_cursor = value.chars().count();
                                             app.input_buf = value;
                                         } else {
                                             let mut s =
@@ -2212,24 +1792,46 @@ pub fn run(
                             Input::ListEdit { .. } => {}
                         }
                     }
-                    KeyCode::Up | KeyCode::Down => {
-                        if let Input::WorkerSelect { candidates, .. } = &app.input {
-                            let cur = app.input_buf.trim().parse::<usize>().unwrap_or(0);
-                            let next = match key.code {
-                                KeyCode::Up => cur.saturating_sub(1),
-                                _ => (cur + 1).min(candidates.len().saturating_sub(1)),
-                            };
-                            app.input_buf = next.to_string();
-                        }
-                        if let Input::Pick { options, idx, .. } = &mut app.input {
-                            *idx = match key.code {
-                                KeyCode::Up => idx.saturating_sub(1),
-                                _ => (*idx + 1).min(options.len().saturating_sub(1)),
-                            };
+                    KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+                        if matches!(
+                            app.input,
+                            Input::WorkerSelect { .. } | Input::Pick { .. } | Input::FindSetting
+                        ) =>
+                    {
+                        match &mut app.input {
+                            Input::WorkerSelect { candidates, .. } => {
+                                let cur = app.input_buf.parse().unwrap_or(0);
+                                app.input_buf = position(key.code, cur, candidates.len(), 8)
+                                    .unwrap_or(0)
+                                    .to_string();
+                            }
+                            Input::Pick { options, idx, .. } => {
+                                *idx = position(key.code, *idx, options.len(), 8).unwrap_or(*idx)
+                            }
+                            Input::FindSetting => {
+                                app.match_index = position(
+                                    key.code,
+                                    app.match_index,
+                                    app.matches_in_editor(&snap_view).len(),
+                                    8,
+                                )
+                                .unwrap_or(0)
+                            }
+                            _ => {}
                         }
                     }
-                    KeyCode::Char(c) => app.input_buf.push(c),
-                    _ => {}
+                    KeyCode::Char('j' | 'k') if matches!(app.input, Input::Pick { .. }) => {
+                        if let Input::Pick { options, idx, .. } = &mut app.input {
+                            *idx = position(key.code, *idx, options.len(), 8).unwrap_or(*idx);
+                        }
+                    }
+                    _ if matches!(app.input, Input::WorkerSelect { .. } | Input::Pick { .. }) => {}
+                    _ => app.edit_input(key),
                 }
                 continue;
             }
@@ -2238,6 +1840,9 @@ pub fn run(
         // Structured job editor: arrows select a field, Enter edits its
         // value, S rewrites the whole job block and reloads.
         if app.mode == Mode::SpecEdit {
+            if app.action_pending {
+                continue;
+            }
             if key.code != KeyCode::Esc
                 && (snap_view.spec_job.as_deref() != app.edit_job.as_deref()
                     || snap_view.spec_json.is_none())
@@ -2247,23 +1852,30 @@ pub fn run(
             }
             match key.code {
                 KeyCode::Esc => {
-                    snap.lock().unwrap_or_else(|e| e.into_inner()).close_spec();
-                    app.mode = Mode::JobDetail;
-                    app.edit_job = None;
+                    if app.spec_original != snap_view.spec_json {
+                        app.confirmation(Confirmation::DiscardSpec);
+                    } else {
+                        snap.lock().unwrap_or_else(|e| e.into_inner()).close_spec();
+                        app.back();
+                    }
                 }
-                KeyCode::Up => app.spec_field = app.spec_field.saturating_sub(1),
-                KeyCode::Down => {
+                KeyCode::Char('/') => app.find_setting(),
+                k if position(k, 0, 0, 1).is_some() => {
                     app.spec_field =
-                        (app.spec_field + 1).min(snap_view.spec_fields.len().saturating_sub(1));
+                        position(k, app.spec_field, snap_view.spec_fields.len(), app.page)
+                            .unwrap_or(0);
                 }
                 KeyCode::Enter => {
                     if let Some((field, value)) = snap_view.spec_fields.get(app.spec_field) {
-                        if matches!(
+                        if field == "name" {
+                            app.notice = Some("Job names are read-only.".into());
+                        } else if matches!(
                             field.as_str(),
                             "options"
                                 | "exclude"
                                 | "env"
                                 | "volumes"
+                                | "docker_options"
                                 | "docker_command"
                                 | "depends_on"
                         ) {
@@ -2278,8 +1890,19 @@ pub fn run(
                                 items,
                                 idx: 0,
                             };
-                        } else if let Some(options) = pick_options_for_field(field, &snap_view) {
-                            let idx = options.iter().position(|(_, v)| v == value).unwrap_or(0);
+                        } else if let Some(mut options) = pick_options_for_field(field, &snap_view)
+                        {
+                            let idx =
+                                options
+                                    .iter()
+                                    .position(|(_, v)| v == value)
+                                    .unwrap_or_else(|| {
+                                        options.insert(
+                                            0,
+                                            (format!("Keep current ({value})"), value.clone()),
+                                        );
+                                        0
+                                    });
                             app.input = Input::Pick {
                                 title: format!(" {field} "),
                                 options,
@@ -2292,42 +1915,40 @@ pub fn run(
                             app.input = Input::SpecValue {
                                 field: field.clone(),
                             };
+                            app.input_cursor = value.chars().count();
                             app.input_buf = value.clone();
                         }
                     }
                 }
-                KeyCode::Char('S') => {
-                    if let Some(job) = app
-                        .edit_job
-                        .clone()
-                        .or_else(|| snap_view.jobs.get(app.selected).map(|j| j.name.clone()))
-                    {
-                        let json = snap_view.spec_json.clone();
-                        let cfg = app.cfg_path.clone();
+                KeyCode::Char('S' | 's') if control || key.code == KeyCode::Char('S') => {
+                    if app.spec_original == snap_view.spec_json {
+                        app.notice = Some("No changes.".into());
+                        continue;
+                    }
+                    if let (Some(source), Some(original), Some(json), Some(path)) = (
+                        app.spec_source.clone(),
+                        app.spec_original.clone(),
+                        snap_view.spec_json.clone(),
+                        app.cfg_path.clone(),
+                    ) {
                         let client = client.clone();
+                        let snap = snap.clone();
                         start_action(
                             &rt,
                             &mut app,
                             &action_tx,
                             async move {
-                                let path = cfg.ok_or("no config path".to_string())?;
-                                let json = json.ok_or("no job spec loaded".to_string())?;
-                                upsert_job_block(&path, &job, &json)?;
-                                let applied = client.reload().await.map_err(|e| e.to_string())?;
-                                Ok::<String, String>(format!(
-                                    "job `{job}` saved, reload applied {applied} job(s)"
-                                ))
+                                save_spec(&path, source, &original, &json)?;
+                                reload_saved(&client).await
                             },
                             move |app, result| {
-                                app.notice = Some(match result {
-                                    Ok(m) => m,
-                                    Err(e) => format!("error: {e}"),
-                                });
+                                if result.is_ok() {
+                                    snap.lock().unwrap_or_else(|e| e.into_inner()).close_spec();
+                                    app.back();
+                                }
+                                app.notice = Some(result.unwrap_or_else(|e| format!("error: {e}")));
                             },
                         );
-                        snap.lock().unwrap_or_else(|e| e.into_inner()).close_spec();
-                        app.edit_job = None;
-                        app.mode = Mode::JobDetail;
                     }
                 }
                 _ => {}
@@ -2335,31 +1956,32 @@ pub fn run(
             continue;
         }
 
-        // Config editor mode: full editing keys.
         if app.mode == Mode::Config {
             match key.code {
-                KeyCode::Esc => {
-                    if app.dirty {
-                        app.notice = Some("unsaved changes discarded".to_string());
-                    }
-                    app.dirty = false;
-                    app.mode = Mode::Jobs;
+                KeyCode::Esc if app.dirty => app.confirmation(Confirmation::DiscardFile),
+                KeyCode::Esc => app.back(),
+                KeyCode::Tab | KeyCode::BackTab if !app.config_files.is_empty() => {
+                    let count = app.config_files.len();
+                    let next = (app.config_idx
+                        + if key.code == KeyCode::Tab {
+                            1
+                        } else {
+                            count - 1
+                        })
+                        % count;
+                    app.switch_file(next);
                 }
-                KeyCode::Tab => {
-                    if app.dirty {
-                        app.notice = Some(
-                            "save changes before switching files (Ctrl+S), or Esc to discard"
-                                .into(),
-                        );
+                KeyCode::Char('p') if control => app.find_setting(),
+                KeyCode::Char('s') if control => {
+                    if !app.dirty {
+                        app.notice = Some("No changes.".into());
                         continue;
                     }
-                    if !app.config_files.is_empty() {
-                        app.config_idx = (app.config_idx + 1) % app.config_files.len();
-                        load_config_file(&mut app);
-                    }
-                }
-                KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if let Some(path) = app.config_files.get(app.config_idx).cloned() {
+                    if let (Some(path), Some(original), Some(root)) = (
+                        app.config_files.get(app.config_idx).cloned(),
+                        app.file_original.clone(),
+                        app.cfg_path.clone(),
+                    ) {
                         let content = app.file_lines.join("\n") + "\n";
                         let saved_path = path.clone();
                         let saved_content = content.clone();
@@ -2369,21 +1991,24 @@ pub fn run(
                             &mut app,
                             &action_tx,
                             async move {
-                                std::fs::write(&path, &content).map_err(|e| e.to_string())?;
-                                if path.file_name().is_some_and(|name| name == "worker.toml") {
-                                    return Ok::<_, String>(format!(
-                                        "{} saved (restart the worker to apply)",
-                                        path.display()
-                                    ));
-                                }
-                                match client.reload().await {
-                                    Ok(n) => Ok(format!(
-                                        "{} saved, reload applied {n} job(s)",
-                                        path.display()
-                                    )),
-                                    Err(e) => {
-                                        Ok(format!("{} saved, reload failed: {e}", path.display()))
-                                    }
+                                let worker =
+                                    path.file_name().is_some_and(|name| name == "worker.toml")
+                                        && path.parent()
+                                            == root
+                                                .canonicalize()
+                                                .ok()
+                                                .as_ref()
+                                                .and_then(|p| p.parent());
+                                config::save_edit(
+                                    if worker { &path } else { &root },
+                                    &path,
+                                    &original,
+                                    &content,
+                                )?;
+                                if worker {
+                                    Ok("Saved. Restart the worker to apply.".into())
+                                } else {
+                                    reload_saved(&client).await
                                 }
                             },
                             move |app, result| {
@@ -2392,127 +2017,114 @@ pub fn run(
                         );
                     }
                 }
-                KeyCode::Up => app.cur_row = app.cur_row.saturating_sub(1),
-                KeyCode::Down => {
-                    app.cur_row = (app.cur_row + 1).min(app.file_lines.len().saturating_sub(1));
-                }
-                KeyCode::Left => app.cur_col = app.cur_col.saturating_sub(1),
-                KeyCode::Right => app.cur_col += 1,
-                KeyCode::Enter => {
-                    let line = app.file_lines.get(app.cur_row).cloned().unwrap_or_default();
-                    let col = char_byte(&line, app.cur_col);
-                    let (head, tail) = line.split_at(col);
-                    app.file_lines[app.cur_row] = head.to_string();
-                    app.file_lines.insert(app.cur_row + 1, tail.to_string());
-                    app.cur_row += 1;
-                    app.cur_col = 0;
-                    app.dirty = true;
-                }
-                KeyCode::Backspace => {
-                    let line = app.file_lines.get(app.cur_row).cloned().unwrap_or_default();
-                    if app.cur_col > 0 {
-                        let position = app.cur_col.min(line.chars().count()).saturating_sub(1);
-                        let col = char_byte(&line, position);
-                        let mut l = line;
-                        if col < l.len() {
-                            l.remove(col);
-                        }
-                        app.file_lines[app.cur_row] = l;
-                        app.cur_col = position;
-                    } else if app.cur_row > 0 {
-                        let removed = app.file_lines.remove(app.cur_row);
-                        app.cur_row -= 1;
-                        let cur = &app.file_lines[app.cur_row];
-                        app.cur_col = cur.chars().count();
-                        app.file_lines[app.cur_row] = format!("{cur}{removed}");
-                    }
-                    app.dirty = true;
-                }
-                KeyCode::Delete => {
-                    if let Some(line) = app.file_lines.get(app.cur_row).cloned() {
-                        if app.cur_col < line.chars().count() && !line.is_empty() {
-                            let mut l = line;
-                            l.remove(char_byte(&l, app.cur_col));
-                            app.file_lines[app.cur_row] = l;
-                            app.dirty = true;
-                        }
-                    }
-                }
-                KeyCode::Char(c) => {
-                    let line = app.file_lines.get(app.cur_row).cloned().unwrap_or_default();
-                    let col = char_byte(&line, app.cur_col);
-                    let mut l = line;
-                    l.insert(col, c);
-                    app.file_lines[app.cur_row] = l;
-                    app.cur_col = app.cur_col.min(
-                        app.file_lines[app.cur_row]
-                            .chars()
-                            .count()
-                            .saturating_sub(1),
-                    ) + 1;
-                    app.dirty = true;
-                }
-                _ => {}
+                _ => app.edit_file(key),
             }
             continue;
         }
 
+        if control && key.code == KeyCode::Char('c') {
+            break Ok(());
+        }
+        if control && key.code != KeyCode::Char('r') {
+            continue;
+        }
+        if app.switch(&snap_view, key.code) || app.navigate(&snap_view, key.code) {
+            continue;
+        }
+        let job_view = matches!(app.mode, Mode::Jobs | Mode::JobDetail);
+        let local_edit = matches!(key.code, KeyCode::Char('e'))
+            || matches!(
+                (app.mode, key.code),
+                (Mode::Jobs, KeyCode::Char('n'))
+                    | (Mode::JobDetail, KeyCode::Char('w'))
+                    | (Mode::Proxies, KeyCode::Char('a' | 'w'))
+            );
+        if local_edit && app.cfg_path.is_none() {
+            app.notice = Some("Editing requires a local manager configuration.".into());
+            continue;
+        }
         match key.code {
-            KeyCode::PageUp if app.mode == Mode::Logs => {
-                app.log_offset = app
-                    .log_offset
-                    .saturating_add(10)
-                    .min(snap_view.log_lines.len().saturating_sub(1))
-            }
-            KeyCode::PageDown if app.mode == Mode::Logs => {
-                app.log_offset = app.log_offset.saturating_sub(10)
-            }
-            KeyCode::End if app.mode == Mode::Logs => app.log_offset = 0,
             KeyCode::Char('q') | KeyCode::F(10) => break Ok(()),
-            KeyCode::F(1) => app.mode = Mode::Jobs,
-            KeyCode::F(2) => app.mode = Mode::Workers,
-            KeyCode::F(3) => app.mode = Mode::Proxies,
-            KeyCode::F(5) => app.mode = Mode::Logs,
-            KeyCode::F(6) | KeyCode::Char('e') if app.cfg_path.is_none() => {
-                app.notice = Some("Configuration editing requires a local manager config".into());
+            KeyCode::Esc => app.back(),
+            KeyCode::Char('?') => app.input = Input::Help(0),
+            KeyCode::Char('R' | 'r') if control || key.code == KeyCode::Char('R') => {
+                refresh.notify_one();
+                panel_tx.send_modify(|_| {});
             }
-            KeyCode::F(6) => {
-                load_config_files(&mut app);
-                app.mode = Mode::Config;
+            KeyCode::Char('f' | 'a' | 'p') if app.mode == Mode::Jobs => app.filter_key(key.code),
+            KeyCode::Char('o') if app.mode == Mode::Jobs => app.order = app.order.cycle(),
+            KeyCode::Char('[' | ']') if matches!(app.mode, Mode::Logs | Mode::JobDetail) => {
+                app.move_job(&snap_view, key.code == KeyCode::Char(']'))
+            }
+            KeyCode::Char('w') if app.mode == Mode::Logs => {
+                app.log_wrap = !app.log_wrap;
+                app.log_x = 0;
+            }
+            KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right if app.mode == Mode::Logs => {
+                app.scroll_log(key.code, &snap_view)
+            }
+            KeyCode::Char('/') if app.mode == Mode::Logs => {
+                app.input_text(Input::FindLog, app.log_search.clone())
+            }
+            KeyCode::Enter if app.mode == Mode::Workers => {
+                if let Some(worker) = app.worker_id.clone() {
+                    app.clear_filters();
+                    app.worker_filter = Some(worker);
+                    app.mode = Mode::Jobs;
+                }
+            }
+            KeyCode::Enter if app.mode == Mode::JobDetail => {
+                if let Some(run) = app
+                    .history_state
+                    .selected()
+                    .and_then(|i| snap_view.history_for(app.selected_name.as_deref()).get(i))
+                {
+                    app.input = Input::Run(Box::new(run.clone()), 0);
+                }
             }
             KeyCode::Char('e') if app.mode == Mode::Proxies => {
-                load_config_files(&mut app);
-                app.mode = Mode::Config;
+                app.open_mode(Mode::Config, &snap_view)
             }
-            KeyCode::Char('e') if app.mode == Mode::JobDetail => {
+            KeyCode::Char('e') if job_view => {
                 // The spec may contain credentials. Fetch it only on an
                 // explicit edit and never render it over a different job.
                 if let Some(name) = app.selected_name.clone() {
                     let selected = name.clone();
+                    let origin = app.mode;
+                    let Some(path) = app.cfg_path.clone() else {
+                        continue;
+                    };
                     let client = client.clone();
                     let snap = snap.clone();
                     start_action(
                         &rt,
                         &mut app,
                         &action_tx,
-                        async move { client.job_spec(&name).await },
+                        async move {
+                            let spec = client.job_spec(&name).await.map_err(|e| e.to_string())?;
+                            let raw = serde_json::to_value(spec)
+                                .map_err(|_| "invalid job specification")?;
+                            job_editor(&path, &name, spec_to_editor(&raw))
+                        },
                         move |app, result| {
                             app.notice = None;
-                            if app.mode != Mode::JobDetail
+                            if app.mode != origin
+                                || !matches!(app.input, Input::None)
                                 || app.selected_name.as_ref() != Some(&selected)
                             {
                                 return;
                             }
                             match result {
-                                Ok(spec) => {
-                                    if let Ok(json) = serde_json::to_value(spec) {
-                                        let mut current =
-                                            snap.lock().unwrap_or_else(|e| e.into_inner());
-                                        current.load_spec(&selected, spec_to_editor(&json));
-                                        app.edit_job = Some(selected);
-                                        app.spec_field = 0;
-                                        app.mode = Mode::SpecEdit;
-                                    }
+                                Ok((source, json)) => {
+                                    let mut current =
+                                        snap.lock().unwrap_or_else(|e| e.into_inner());
+                                    app.spec_original = Some(json.clone());
+                                    app.spec_origin = origin;
+                                    app.spec_source = Some(source);
+                                    current.load_spec(&selected, json);
+                                    app.edit_job = Some(selected);
+                                    app.spec_field = 0;
+                                    app.mode = Mode::SpecEdit;
                                 }
                                 Err(error) => {
                                     app.notice =
@@ -2523,67 +2135,42 @@ pub fn run(
                     );
                 }
             }
-            KeyCode::Up => {
-                if app.mode == Mode::Workers {
-                    let cur = app.workers_state.selected().unwrap_or(0);
-                    let next = cur.saturating_sub(1);
-                    app.workers_state.select(Some(next));
-                } else {
-                    app.move_job(&snap_view, false);
-                }
-            }
-            KeyCode::Down => {
-                if app.mode == Mode::Workers {
-                    let cur = app.workers_state.selected().unwrap_or(0);
-                    let next = (cur + 1).min(snap_view.workers.len().saturating_sub(1));
-                    app.workers_state.select(Some(next));
-                } else {
-                    app.move_job(&snap_view, true);
-                }
-            }
             KeyCode::Char('d') if app.mode == Mode::Workers => {
-                let idx = app.workers_state.selected().unwrap_or(0);
-                if let Some(w) = snap_view.workers.get(idx) {
-                    let client = client.clone();
-                    let id = w.id.clone();
-                    let for_async = id.clone();
-                    start_action(
-                        &rt,
-                        &mut app,
-                        &action_tx,
-                        async move { client.unregister(&for_async).await },
-                        move |app, result| {
-                            app.notice = Some(match result {
-                                Ok(()) => format!("worker `{id}` removed"),
-                                Err(e) => format!("error: {e}"),
-                            });
+                if let Some(id) = app.worker_id.clone() {
+                    app.confirmation(Confirmation::Remove(id));
+                }
+            }
+            KeyCode::Enter if app.mode == Mode::Jobs => app.open_mode(Mode::JobDetail, &snap_view),
+            KeyCode::Char('w') if app.mode == Mode::JobDetail => {
+                if let Some(job) = app.selected_job(&snap_view) {
+                    let mut candidates: Vec<_> = snap_view
+                        .workers
+                        .iter()
+                        .filter(|w| w.status.eq_ignore_ascii_case("ONLINE"))
+                        .map(|w| w.id.clone())
+                        .collect();
+                    if let Some(target) = &job.configured_worker {
+                        if !candidates.contains(target) {
+                            candidates.push(target.clone());
+                        }
+                    }
+                    candidates.push("(auto)".into());
+                    let idx = job
+                        .configured_worker
+                        .as_ref()
+                        .and_then(|id| candidates.iter().position(|v| v == id))
+                        .unwrap_or(candidates.len() - 1);
+                    app.input_text(
+                        Input::WorkerSelect {
+                            job: job.name.clone(),
+                            candidates,
                         },
+                        idx.to_string(),
                     );
                 }
             }
-            KeyCode::Enter if app.mode == Mode::Jobs => app.mode = Mode::JobDetail,
-            KeyCode::Char('w') if app.mode == Mode::JobDetail => {
-                if let Some(job) = snap_view.jobs.get(app.selected) {
-                    let candidates: Vec<String> = snap_view
-                        .workers
-                        .iter()
-                        .filter(|w| w.status == "ONLINE")
-                        .map(|w| w.id.clone())
-                        .collect();
-                    if candidates.is_empty() {
-                        app.notice = Some("no ONLINE workers to choose from".to_string());
-                    } else {
-                        app.input = Input::WorkerSelect {
-                            job: job.name.clone(),
-                            candidates,
-                        };
-                        app.input_buf = "0".to_string();
-                    }
-                }
-            }
-            KeyCode::Esc if app.mode == Mode::JobDetail => app.mode = Mode::Jobs,
-            KeyCode::Char('r') if app.mode == Mode::Jobs || app.mode == Mode::JobDetail => {
-                if let Some(job) = snap_view.jobs.get(app.selected) {
+            KeyCode::Char('r') if job_view && key.kind != KeyEventKind::Repeat => {
+                if let Some(job) = app.selected_job(&snap_view) {
                     let client = client.clone();
                     let name = job.name.clone();
                     let for_async = name.clone();
@@ -2596,7 +2183,7 @@ pub fn run(
                             app.notice = Some(match result {
                                 Ok(id) => format!(
                                     "run triggered for `{name}`: {}",
-                                    &id[..id.len().min(8)]
+                                    id.chars().take(8).collect::<String>()
                                 ),
                                 Err(e) => format!("error: {e}"),
                             });
@@ -2604,81 +2191,86 @@ pub fn run(
                     );
                 }
             }
-            KeyCode::Char('s') if app.mode == Mode::Jobs || app.mode == Mode::JobDetail => {
-                if let Some(job) = snap_view.jobs.get(app.selected) {
-                    let client = client.clone();
-                    let name = job.name.clone();
-                    let for_async = name.clone();
-                    start_action(
-                        &rt,
-                        &mut app,
-                        &action_tx,
-                        async move { client.stop_run(&for_async).await },
-                        move |app, result| {
-                            app.notice = Some(match result {
-                                Ok(()) => format!("stop requested for `{name}`"),
-                                Err(e) => format!("error: {e}"),
-                            });
-                        },
-                    );
-                }
-            }
-            KeyCode::Char('/') if app.mode == Mode::Jobs => {
-                app.input = Input::Search;
-                app.input_buf = app.search.clone();
-            }
-            KeyCode::Char('D') if app.mode == Mode::Jobs || app.mode == Mode::JobDetail => {
-                if let Some(job) = app.selected_job(&snap_view).map(|j| j.name.clone()) {
-                    let client = client.clone();
-                    let name = job.clone();
-                    start_action(
-                        &rt,
-                        &mut app,
-                        &action_tx,
-                        async move { client.delete_job(&job).await },
-                        move |app, result| {
-                            app.notice = Some(match result {
-                                Ok(()) => {
-                                    app.mode = Mode::Jobs;
-                                    format!("deleted job `{name}` (config + database)")
-                                }
-                                Err(e) => format!("delete `{name}` failed: {e}"),
-                            });
-                        },
-                    );
-                    // Force the next tick to refresh jobs; the deleted name
-                    // must not stay selected.
-                    if app.selected > 0 {
-                        app.selected -= 1;
-                        app.jobs_state.select(Some(app.selected));
+            KeyCode::Char('s') if job_view => {
+                if let Some(job) = app.selected_job(&snap_view) {
+                    let status = job.status.to_ascii_lowercase();
+                    if Filter::Active.matches(&status) || Filter::Waiting.matches(&status) {
+                        app.confirmation(Confirmation::Stop {
+                            name: job.name.clone(),
+                            run: job.last_run.as_ref().map(|r| r.id.clone()),
+                        });
+                    } else {
+                        app.notice = Some("No active sync for this job.".into());
                     }
                 }
             }
+            KeyCode::Char('/') if app.mode == Mode::Jobs => {
+                app.previous_job = app.selected_name.clone();
+                app.input_text(Input::Search, app.search.clone());
+            }
+            KeyCode::Char('D') if job_view => {
+                if let Some(job) = app.selected_job(&snap_view) {
+                    app.confirmation(Confirmation::Delete(job.name.clone()));
+                }
+            }
             KeyCode::Char('n') if app.mode == Mode::Jobs => {
-                app.input = Input::JobName;
-                app.input_buf.clear();
+                app.input_text(Input::JobName, String::new())
             }
             KeyCode::Char('a') if app.mode == Mode::Proxies => {
-                app.input = Input::ProxyName;
-                app.input_buf.clear();
+                app.input_text(Input::ProxyName, String::new())
             }
-            KeyCode::Char('w') if app.mode == Mode::Proxies => {
-                let client = client.clone();
-                let cfg = app.cfg_path.clone();
-                start_action(
-                    &rt,
-                    &mut app,
-                    &action_tx,
-                    async move { register_cf_warp(&client, &cfg).await },
-                    move |app, result| {
-                        app.notice = Some(match result {
-                            Ok(m) => m,
-                            Err(e) => format!("error: {e}"),
-                        });
-                    },
-                );
-            }
+            KeyCode::Char('w') if app.mode == Mode::Proxies => app.confirmation(Confirmation::Warp),
             _ => {}
+        }
+    }
+}
+
+async fn reload_saved(client: &Client) -> Result<String, String> {
+    match client.reload().await {
+        Ok(0) => Ok("Saved and reloaded. No jobs changed.".into()),
+        Ok(1) => Ok("Saved and reloaded 1 job.".into()),
+        Ok(n) => Ok(format!("Saved and reloaded {n} jobs.")),
+        Err(e) => Ok(format!("error: Saved to disk. Reload failed ({e}).")),
+    }
+}
+
+impl Confirmation {
+    fn still_valid(&self, snap: &Snapshot) -> bool {
+        match self {
+            Self::Remove(id) => {
+                snap.worker_error.is_none()
+                    && snap
+                        .workers
+                        .iter()
+                        .any(|w| &w.id == id && w.jobs_running == 0)
+            }
+            Self::Stop { name, run } => {
+                snap.error.is_none()
+                    && snap.jobs.iter().any(|j| {
+                        &j.name == name && j.last_run.as_ref().map(|r| &r.id) == run.as_ref()
+                    })
+            }
+            Self::Delete(name) => snap.error.is_none() && snap.jobs.iter().any(|j| &j.name == name),
+            _ => true,
+        }
+    }
+
+    async fn submit(self, client: &Client, cfg: &Option<PathBuf>) -> Result<String, String> {
+        match self {
+            Self::Remove(id) => {
+                client.unregister(&id).await.map_err(|e| e.to_string())?;
+                Ok(format!("Removed worker {id}."))
+            }
+            Self::Delete(name) => {
+                client.delete_job(&name).await.map_err(|e| e.to_string())?;
+                Ok(format!("Deleted {name} and its history."))
+            }
+            Self::Stop { name, .. } => {
+                client.stop_run(&name).await.map_err(|e| e.to_string())?;
+                Ok(format!("Stop requested for {name}."))
+            }
+            Self::Warp => register_cf_warp(client, cfg).await,
+            _ => Err("No manager action selected.".into()),
         }
     }
 }
@@ -2695,54 +2287,50 @@ fn resolve_creds(
     manager: Option<String>,
     token: Option<String>,
 ) -> Result<ConsoleConnection, String> {
+    // An explicit remote can be used from a laptop with no manager config.
+    if let (None, Some(url), Some(token)) = (&config, &manager, &token) {
+        return Ok(ConsoleConnection {
+            url: url.clone(),
+            token: token.clone(),
+            ca_cert: None,
+            editable_config: None,
+        });
+    }
     let path = find_config(config)?;
     if path.file_name().is_some_and(|f| f == "worker.toml") {
         // Reuse config expansion and include handling. A worker connection
         // grants no access to a local manager configuration editor.
         let cfg = ConfigLoader::load(&path, &CliOverrides::default()).map_err(|e| e.to_string())?;
-        let worker = cfg
-            .extras
-            .get("worker")
-            .and_then(|v| v.as_table())
-            .ok_or("worker.toml needs a [worker] section")?;
-        let field = |k: &str| {
-            worker
-                .get(k)
-                .and_then(|v| v.as_str())
-                .filter(|v| !v.is_empty())
-        };
-        let assigned = field("manager").ok_or("missing worker.manager")?;
-        let url = manager.unwrap_or_else(|| assigned.to_owned());
+        let worker = cfg.worker.ok_or("worker.toml needs a [worker] section")?;
+        let assigned = worker.manager;
+        let url = manager.unwrap_or_else(|| assigned.clone());
         let same_manager = url.trim_end_matches('/') == assigned.trim_end_matches('/');
         if !same_manager && token.is_none() {
             return Err("pass --token when overriding the worker manager".into());
         }
         return Ok(ConsoleConnection {
             url,
-            token: token
-                .or_else(|| field("token").map(str::to_owned))
-                .ok_or("missing worker.token")?,
-            ca_cert: field("ca_cert").filter(|_| same_manager).map(PathBuf::from),
+            token: token.unwrap_or(worker.token),
+            ca_cert: worker
+                .ca_cert
+                .filter(|path| same_manager && !path.is_empty())
+                .map(PathBuf::from),
             editable_config: None,
         });
     }
     let cfg = ConfigLoader::load_api(&path).map_err(|e| e.to_string())?;
-    let url = manager.unwrap_or_else(|| {
-        let scheme = if cfg.tls.cert.is_some() {
-            "https"
-        } else {
-            "http"
-        };
-        format!("{scheme}://{}", cfg.listen)
-    });
-    let token = token
-        .or_else(|| cfg.tokens.first().map(|t| t.token.clone()))
-        .ok_or("no api token configured (set [api.tokens] or pass --token)")?;
+    let (url, token) = cfg.client_credentials(manager, token)?;
+    let same_host = url.trim_end_matches('/') == cfg.local_url();
+    let can_edit = same_host
+        && cfg
+            .tokens
+            .iter()
+            .any(|entry| entry.token == token && entry.role == "admin");
     Ok(ConsoleConnection {
         url,
         token,
         ca_cert: None,
-        editable_config: Some(path),
+        editable_config: can_edit.then_some(path),
     })
 }
 
@@ -3072,6 +2660,212 @@ mod interaction_tests {
             ..Default::default()
         }
     }
+
+    #[test]
+    fn pasted_text_is_never_a_shortcut_and_sensitive_values_are_hidden() {
+        let mut app = App::new(Some("console.toml".into()));
+        let snap = jobs(&["git"]);
+        app.reconcile_selection(&snap);
+        app.paste("Dyr");
+        assert!(matches!(app.input, Input::None) && !app.action_pending && app.mode == Mode::Jobs);
+        app.mode = Mode::Config;
+        app.file_original = Some("".into());
+        app.file_lines = vec![String::new()];
+        app.paste("token = 'sensitive-text'\r\n# 新增");
+        assert_eq!(app.cur_row, 1);
+        assert_eq!(app.cur_col, 4);
+        let view = screen(&mut app, &snap, 90, 22);
+        assert!(view.contains("token") && !view.contains("sensitive-text"));
+        app.reveal = true;
+        assert!(screen(&mut app, &snap, 90, 22).contains("sensitive-text"));
+        app.back();
+        assert!(!app.reveal && app.file_lines.is_empty());
+        app.input_text(Input::Search, "新任务".into());
+        app.input_cursor = 1;
+        app.paste("的");
+        assert_eq!(app.input_buf, "新的任务");
+    }
+
+    #[test]
+    fn warnings_and_empty_panels_remain_usable_at_small_sizes() {
+        let mut snap = jobs(&["one"]);
+        snap.jobs[0].status = "success_with_warnings".into();
+        let mut app = App::new(None);
+        app.reconcile_selection(&snap);
+        app.mode = Mode::Logs;
+        snap.log_job = Some("one".into());
+        snap.log_lines = vec!["INFO: 镜像".repeat(32) + " /end"];
+        app.log_wrap = true;
+        let view = screen(&mut app, &snap, 48, 11);
+        assert!(view.contains("/end"), "{view}");
+        for (w, h) in [(1, 1), (8, 4), (25, 6), (54, 16)] {
+            for input in [
+                Input::Help(999),
+                Input::Search,
+                Input::FindLog,
+                Input::Confirm(Confirmation::Delete("one".into())),
+            ] {
+                app.input = input;
+                screen(&mut app, &snap, w, h);
+            }
+        }
+    }
+
+    fn screen(app: &mut App, snap: &Snapshot, width: u16, height: u16) -> String {
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        term.draw(|frame| render(frame, app, snap)).unwrap();
+        let buffer = term.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn paging_moves_the_viewport_and_filtering_preserves_the_current_job() {
+        let mut snap = jobs(&["j"]);
+        snap.jobs = (0..135)
+            .map(|i| {
+                let mut job = snap.jobs[0].clone();
+                job.name = format!("job{i:03}");
+                job.status = if i == 72 { "FAILED" } else { "success" }.into();
+                job
+            })
+            .collect();
+        let mut app = App::new(None);
+        app.reconcile_selection(&snap);
+        let initial = screen(&mut app, &snap, 80, 24);
+        assert!(initial.contains("job000") && initial.contains("1 failed"));
+        app.navigate(&snap, KeyCode::PageDown);
+        let page = screen(&mut app, &snap, 80, 24);
+        assert!(page.contains("job025") && !page.contains("job001"));
+        app.filter_key(KeyCode::Char('f'));
+        app.reconcile_selection(&snap);
+        assert_eq!(app.selected_name.as_deref(), Some("job072"));
+        app.open_mode(Mode::Logs, &snap);
+        snap.jobs[72].status = "success".into();
+        app.reconcile_selection(&snap);
+        assert_eq!(app.selected_name.as_deref(), Some("job072"));
+        app.back();
+        app.reconcile_selection(&snap);
+        assert!(app.selected_job(&snap).is_none());
+    }
+
+    #[test]
+    fn proxy_and_worker_selections_are_independent_and_bound_by_id() {
+        let mut snap = jobs(&["first", "second"]);
+        snap.workers=serde_json::from_value(serde_json::json!([
+            {"id":"w1","hostname":"zfs","address":"local","version":"1","labels":[],"capabilities":{},"status":"ONLINE","jobs_running":0,"last_heartbeat":1},
+            {"id":"w2","hostname":"web","address":"local","version":"1","labels":[],"capabilities":{},"status":"ONLINE","jobs_running":0,"last_heartbeat":1}
+        ])).unwrap();
+        snap.proxies = vec![
+            serde_json::json!({"name":"local"}),
+            serde_json::json!({"name":"remote"}),
+        ];
+        let mut app = App::new(None);
+        app.reconcile_selection(&snap);
+        assert_eq!(app.workers_state.selected(), Some(0));
+        app.mode = Mode::Workers;
+        app.navigate(&snap, KeyCode::Down);
+        app.reconcile_selection(&snap);
+        assert_eq!(app.worker_id.as_deref(), Some("w2"));
+        let confirmed = Confirmation::Remove("w2".to_owned());
+        snap.workers.reverse();
+        app.mode = Mode::Proxies;
+        app.navigate(&snap, KeyCode::End);
+        app.reconcile_selection(&snap);
+        assert_eq!(app.proxies_state.selected(), Some(1));
+        assert_eq!(app.workers_state.selected(), Some(0));
+        assert_eq!(app.selected_job(&snap).unwrap().name, "first");
+        assert!(confirmed.still_valid(&snap));
+        snap.workers.remove(0);
+        assert!(!confirmed.still_valid(&snap));
+    }
+
+    #[test]
+    fn paused_logs_hold_the_window_until_end_and_errors_are_visible() {
+        let mut snap = jobs(&["git", "other"]);
+        let mut app = App::new(None);
+        app.reconcile_selection(&snap);
+        app.open_mode(Mode::Logs, &snap);
+        snap.log_job = Some("git".into());
+        snap.log_lines = (0..50).map(|i| format!("item-{i:02}")).collect();
+        assert!(screen(&mut app, &snap, 80, 20).contains("item-49"));
+        app.navigate(&snap, KeyCode::PageUp);
+        assert!(app.panel().is_none());
+        let paused = screen(&mut app, &snap, 80, 20);
+        assert!(paused.contains("PAUSED") && !paused.contains("item-49"));
+        snap.log_lines = vec!["new content".into()];
+        assert_eq!(paused, screen(&mut app, &snap, 80, 20));
+        app.navigate(&snap, KeyCode::End);
+        assert!(screen(&mut app, &snap, 80, 20).contains("new content"));
+        app.navigate(&snap, KeyCode::Down);
+        snap.panel_error = Some((Panel::Logs("other".into()), "HTTP 403 Forbidden".into()));
+        let other = screen(&mut app, &snap, 80, 20);
+        assert!(other.contains("403") && !other.contains("new content"));
+    }
+
+    #[test]
+    fn editing_fields_preserves_literals_and_skips_unused_files() {
+        let dir = std::env::temp_dir().join(synora_core::RunId::new().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("synora.toml");
+        let live = dir.join("a.toml");
+        let copy = dir.join("a-backup.toml");
+        std::fs::write(&path, "include=['a.toml']\n").unwrap();
+        let original="[[jobs]]\nname='a'\nprovider='script'\ncommand='test -d \"${HOME}\"' # keep\nstorage='/repo'\nschedule='manual'\n";
+        std::fs::write(&live, original).unwrap();
+        std::fs::write(&copy, original).unwrap();
+        upsert_job_worker(&path, "a", "worker-1").unwrap();
+        let (source, before) = job_editor(
+            &path,
+            "a",
+            serde_json::json!({"command":"EXPANDED","extra_default":"keep off disk"}),
+        )
+        .unwrap();
+        let mut after = before.clone();
+        set_json_field(&mut after, "schedule", "interval 6h");
+        save_spec(&path, source, &before, &after).unwrap();
+        let changed = std::fs::read_to_string(&live).unwrap();
+        assert!(
+            changed.contains("${HOME}")
+                && changed.contains("# keep")
+                && !changed.contains("extra_default")
+        );
+        assert!(changed.contains("worker-1") && changed.contains("every = \"6h\""));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), original);
+        assert!(config::save_edit(&path, &live, original, "").is_err());
+        assert!(config::save_edit(&path, &live, &changed, "[[jobs]]\nname='a'\n").is_err());
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), changed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_remote_requires_own_credentials_and_never_edits_local_files() {
+        let dir = std::env::temp_dir().join(synora_core::RunId::new().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("synora.toml");
+        std::fs::write(&path,"[api]\nlisten='0.0.0.0:8999'\n[[api.tokens]]\nrole='admin'\nname='local'\ntoken='local-unit-test-token-value-123456789'\n").unwrap();
+        let remote = Some("https://manager.example".into());
+        let local = resolve_creds(Some(path.clone()), None, None).unwrap();
+        assert_eq!(local.url, "http://127.0.0.1:8999");
+        assert!(resolve_creds(Some(path.clone()), remote.clone(), None).is_err());
+        let other = resolve_creds(Some(path), remote.clone(), Some("other".into())).unwrap();
+        assert!(other.editable_config.is_none());
+        assert_eq!(
+            resolve_creds(None, remote, Some("other".into()))
+                .unwrap()
+                .token,
+            "other"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn filtering_and_refresh_keep_action_target_on_highlighted_job() {
         let mut app = App::new(None);

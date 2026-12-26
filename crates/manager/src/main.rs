@@ -47,39 +47,8 @@ async fn main() -> Result<(), String> {
         )
         .init();
 
-    // Serve HTTP expose proxies for the manager's own proxy configs. Workers
-    // receive these addresses with the assignment and must not talk to
-    // manager-local loopback/SOCKS directly. Auth is optional: rsync's
-    // RSYNC_PROXY=host:port cannot send Basic credentials.
-    for (name, p) in &cfg.proxies {
-        let Some(expose) = &p.expose else { continue };
-        let config::ProxyKind::Forward { url, .. } = &p.kind else {
-            continue;
-        };
-        let (user, pass) = p
-            .expose_auth
-            .as_deref()
-            .and_then(|auth| auth.split_once(':'))
-            .map(|(u, pw)| (u.to_string(), pw.to_string()))
-            .unwrap_or_default();
-        let e2 = expose.clone();
-        let u2 = url.clone();
-        tokio::spawn(async move {
-            if let Err(e) = netroute::serve_auth_proxy(&e2, &u2, &user, &pass).await {
-                tracing::error!("proxy expose {e2} failed: {e}");
-            }
-        });
-        tracing::info!(
-            "proxy `{name}`: serving HTTP expose {expose}{}",
-            if p.expose_auth.is_some() {
-                " (auth)"
-            } else {
-                ""
-            }
-        );
-    }
-
     let engine = Engine::new(cfg, &PathBuf::from("migrations"), false).await?;
+    engine.serve_manager_proxies().await?;
     engine.set_config_source(path.clone(), overrides);
     engine.sync_config().await?;
 
@@ -88,14 +57,9 @@ async fn main() -> Result<(), String> {
     let picker_clone = picker.clone();
     engine.set_planner(move |job| picker_clone.pick(job));
 
-    // Proxy/egress probing (user: per-proxy latency + egress IP, default CF
-    // egress for probe traffic). Reads the engine's NetRoute so reloads
-    // (TUI-added proxies) take effect on the next probe tick.
-    let probes: std::sync::Arc<
-        std::sync::RwLock<std::collections::HashMap<String, netroute::ProxyProbe>>,
-    > = std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+    // Probe the current route generation. Old snapshots cannot publish
+    // probe results into a newly reloaded configuration.
     {
-        let probes = probes.clone();
         let probe_engine = engine.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -107,8 +71,7 @@ async fn main() -> Result<(), String> {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 if let Some(nr) = nr {
-                    let results = nr.probe_all().await;
-                    *probes.write().unwrap_or_else(|e| e.into_inner()) = results;
+                    nr.probe_all().await;
                 }
             }
         });
@@ -393,7 +356,7 @@ async fn main() -> Result<(), String> {
         }
     });
 
-    let (router, state) = router::build(engine.clone(), picker.clone(), probes.clone());
+    let (router, state) = router::build(engine.clone(), picker.clone());
     let listen = engine.cfg.api.listen;
     let tls = engine.cfg.api.tls.clone();
     // Bind BEFORE spawning: a taken port must fail startup, not run silently

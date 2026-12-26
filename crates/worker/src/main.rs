@@ -10,7 +10,6 @@ use clap::Parser;
 use config::{CliOverrides, ConfigLoader};
 use engine::run_once;
 use logs::{tail_run_log, LiveLogs};
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,61 +25,12 @@ struct Cli {
     config: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-struct WorkerConfig {
-    /// Friendly worker name; registers as this id instead of the token name.
-    name: Option<String>,
-    /// Hostname reported to the manager (defaults to the system hostname).
-    hostname: Option<String>,
-    manager: String,
-    token: String,
-    #[serde(default)]
-    labels: Vec<String>,
-    #[serde(default = "default_max_concurrency")]
-    max_concurrency: u32,
-    #[serde(default = "default_log_dir")]
-    log_dir: String,
-    ca_cert: Option<String>,
-    /// Image used to run git/script jobs. Empty falls back to the default.
-    #[serde(default = "default_scripts_image")]
-    scripts_image: String,
-}
-
-fn default_max_concurrency() -> u32 {
-    8
-}
-fn default_log_dir() -> String {
-    "/var/log/synora".into()
-}
-fn default_scripts_image() -> String {
-    "ghcr.io/palvef/synora-scripts:latest".into()
-}
-
 struct Running {
     lease_token: String,
     cancel: CancellationToken,
     lease_timed_out: Arc<AtomicBool>,
     job: String,
     usage: provider::UsageSink,
-}
-
-/// Convert TOML worker configuration into its JSON representation.
-fn toml_to_json(v: toml::Value) -> serde_json::Value {
-    match v {
-        toml::Value::String(s) => serde_json::Value::String(s),
-        toml::Value::Integer(i) => serde_json::Value::Number(i.into()),
-        toml::Value::Float(f) => serde_json::Number::from_f64(f)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        toml::Value::Boolean(b) => serde_json::Value::Bool(b),
-        toml::Value::Array(a) => {
-            serde_json::Value::Array(a.into_iter().map(toml_to_json).collect())
-        }
-        toml::Value::Table(t) => {
-            serde_json::Value::Object(t.into_iter().map(|(k, v)| (k, toml_to_json(v))).collect())
-        }
-        toml::Value::Datetime(d) => serde_json::Value::String(d.to_string()),
-    }
 }
 
 #[tokio::main]
@@ -108,16 +58,10 @@ async fn main() -> Result<(), String> {
             cfg.daemon.default_proxy.as_deref(),
         )))
     };
-    let worker_cfg: WorkerConfig = cfg
-        .extras
-        .get("worker")
-        .and_then(|v| toml::Value::try_from(v.clone()).ok())
-        .and_then(|t| serde_json::from_value(toml_to_json(t)).ok())
-        .ok_or("config needs a [worker] section with manager + token")?;
-    if worker_cfg.manager.is_empty() || worker_cfg.token.is_empty() {
-        return Err("[worker] requires `manager` (URL) and `token`".to_string());
-    }
-
+    let worker_cfg = cfg
+        .worker
+        .as_ref()
+        .ok_or("config needs a [worker] section")?;
     let client = match &worker_cfg.ca_cert {
         Some(ca) => {
             let pem = std::fs::read(ca).map_err(|e| format!("cannot read ca_cert: {e}"))?;
@@ -177,11 +121,7 @@ async fn main() -> Result<(), String> {
         worker_cfg.manager,
         worker_cfg.labels,
         worker_cfg.max_concurrency,
-        if worker_cfg.scripts_image.trim().is_empty() {
-            "(native)"
-        } else {
-            worker_cfg.scripts_image.trim()
-        }
+        worker_cfg.scripts_image.trim()
     );
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -378,14 +318,7 @@ async fn main() -> Result<(), String> {
                     let client = client.clone();
                     let running = running.clone();
                     let log_dir = PathBuf::from(&worker_cfg.log_dir);
-                    let scripts_image = {
-                        let image = worker_cfg.scripts_image.trim();
-                        Some(if image.is_empty() {
-                            default_scripts_image()
-                        } else {
-                            image.to_string()
-                        })
-                    };
+                    let scripts_image = Some(worker_cfg.scripts_image.trim().to_owned());
                     let worker_id = worker_id.clone();
                     let cancel = CancellationToken::new();
                     let lease_timed_out = Arc::new(AtomicBool::new(false));
@@ -565,6 +498,7 @@ fn find_config(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     for candidate in [
         "synora.toml",
         "config/synora.toml",
+        "/etc/synora/worker.toml",
         "/etc/synora/synora.toml",
     ] {
         let p = PathBuf::from(candidate);

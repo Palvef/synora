@@ -28,6 +28,7 @@ pub struct ResolvedConfig {
     pub version: u64,
     pub daemon: DaemonConfig,
     pub api: ApiConfig,
+    pub worker: Option<crate::WorkerConfig>,
     pub jobs: Vec<JobSpec>,
     /// Validated network, storage, and worker configuration.
     pub proxies: HashMap<String, ProxyConfig>,
@@ -167,6 +168,42 @@ pub struct ApiConfig {
     pub status_format: String,
 }
 
+impl ApiConfig {
+    pub fn local_url(&self) -> String {
+        let mut listen = self.listen;
+        if listen.ip().is_unspecified() {
+            listen.set_ip(if listen.is_ipv4() {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            } else {
+                std::net::Ipv6Addr::LOCALHOST.into()
+            });
+        }
+        let scheme = if self.tls.cert.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        format!("{scheme}://{listen}")
+    }
+
+    /// Only use credentials from disk with their configured endpoint.
+    pub fn client_credentials(
+        &self,
+        manager: Option<String>,
+        token: Option<String>,
+    ) -> Result<(String, String), String> {
+        let local = self.local_url();
+        let url = manager.unwrap_or_else(|| local.clone());
+        if url.trim_end_matches('/') != local && token.is_none() {
+            return Err("pass --token when overriding the manager".into());
+        }
+        let token = token
+            .or_else(|| self.tokens.first().map(|t| t.token.clone()))
+            .ok_or("no api token configured (set [[api.tokens]] or pass --token)")?;
+        Ok((url, token))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TlsConfig {
     pub cert: Option<PathBuf>,
@@ -198,8 +235,9 @@ struct JobEntry {
     line: usize,
 }
 
-struct LoadState {
-    files: usize,
+struct LoadState<'a> {
+    sources: Vec<PathBuf>,
+    edit: Option<(&'a Path, &'a str)>,
     bytes: usize,
     /// Files on the current include path (for cycle detection).
     stack: HashSet<PathBuf>,
@@ -214,7 +252,8 @@ impl ConfigLoader {
         config_path: &Path,
         overrides: &CliOverrides,
     ) -> Result<ResolvedConfig, ConfigError> {
-        let (root, jobs) = load_documents(config_path, false)?;
+        let (root, state) = load_documents(config_path, false, None)?;
+        let jobs = state.jobs;
         let mut cfg = resolve(&root, jobs)?;
         apply_env_overrides(&mut cfg)?;
         apply_cli_overrides(&mut cfg, overrides)?;
@@ -222,7 +261,7 @@ impl ConfigLoader {
     }
     /// Client connection settings without deserializing or validating every job.
     pub fn load_api(config_path: &Path) -> Result<ApiConfig, ConfigError> {
-        let (root, _) = load_documents(config_path, true)?;
+        let (root, _) = load_documents(config_path, true, None)?;
         let api_root = RootDoc {
             api: root.api,
             ..RootDoc::default()
@@ -237,15 +276,43 @@ impl ConfigLoader {
     }
 }
 
-fn load_documents(
+impl ConfigLoader {
+    /// Canonical files reached through the normal include and environment rules.
+    pub fn sources(config_path: &Path) -> Result<Vec<PathBuf>, ConfigError> {
+        let (_, state) = load_documents(config_path, true, None)?;
+        Ok(state.sources)
+    }
+
+    /// Parse and resolve an editor's candidate without changing disk or the cache.
+    pub(crate) fn validate_edit(
+        root: &Path,
+        target: &Path,
+        content: &str,
+    ) -> Result<(), ConfigError> {
+        let (doc, state) = load_documents(root, false, Some((target, content)))?;
+        if !state.sources.iter().any(|p| p == target) {
+            return Err(ConfigError::new(
+                target.display().to_string(),
+                0,
+                "file no longer included",
+            ));
+        }
+        let mut config = resolve(&doc, state.jobs)?;
+        apply_env_overrides(&mut config)
+    }
+}
+
+fn load_documents<'a>(
     config_path: &Path,
     connection_only: bool,
-) -> Result<(RootDoc, Vec<JobEntry>), ConfigError> {
+    edit: Option<(&'a Path, &'a str)>,
+) -> Result<(RootDoc, LoadState<'a>), ConfigError> {
     let root = config_path.canonicalize().map_err(|_| {
         ConfigError::new(config_path.display().to_string(), 0, "cannot read config")
     })?;
     let mut state = LoadState {
-        files: 0,
+        sources: Vec::new(),
+        edit,
         bytes: 0,
         stack: HashSet::new(),
         jobs: Vec::new(),
@@ -253,10 +320,21 @@ fn load_documents(
     };
     let mut merged = None;
     load_file(&root, &mut state, &mut merged, 0)?;
-    Ok((deserialize_root(merged.as_ref())?, state.jobs))
+    let doc = deserialize_root(merged.as_ref())?;
+    if !connection_only
+        && config_path.file_name().is_some_and(|f| f == "worker.toml")
+        && doc.worker.is_none()
+    {
+        return Err(ConfigError::new(
+            config_path.display().to_string(),
+            0,
+            "worker.toml requires a [worker] section",
+        ));
+    }
+    Ok((doc, state))
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Default)]
 struct FileStamp {
     len: u64,
     modified: Option<std::time::SystemTime>,
@@ -323,6 +401,28 @@ fn read_document(path: &Path, file: &str) -> Result<CachedDocument, ConfigError>
             return Ok(cached);
         }
     }
+    let entry = parse_document(raw, file, stamp)?;
+    let mut cache = document_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_CONFIG_FILES
+        || cache
+            .values()
+            .map(|value| value.raw.len() + value.expanded.len())
+            .sum::<usize>()
+            + entry.raw.len()
+            + entry.expanded.len()
+            > MAX_CONFIG_BYTES * 2
+    {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), entry.clone());
+    Ok(entry)
+}
+
+fn parse_document(
+    raw: String,
+    file: &str,
+    stamp: FileStamp,
+) -> Result<CachedDocument, ConfigError> {
     let expanded = expand_env(&raw, file)?;
     let im: toml_edit::ImDocument<String> =
         expanded.parse().map_err(|e: toml_edit::TomlError| {
@@ -339,35 +439,15 @@ fn read_document(path: &Path, file: &str) -> Result<CachedDocument, ConfigError>
         .and_then(|item| item.span())
         .map(|span| line_of(&expanded, Some(span)))
         .unwrap_or(0);
-    let doc = expanded.parse().map_err(|e: toml_edit::TomlError| {
-        ConfigError::new(
-            file,
-            line_of(&expanded, e.span()),
-            "TOML syntax error (source omitted to protect secrets)",
-        )
-    })?;
-    let entry = CachedDocument {
+    let doc = im.into_mut();
+    Ok(CachedDocument {
         stamp,
         raw,
         expanded,
         doc: std::sync::Arc::new(doc),
         job_lines,
         include_line,
-    };
-    let mut cache = document_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= MAX_CONFIG_FILES
-        || cache
-            .values()
-            .map(|value| value.raw.len() + value.expanded.len())
-            .sum::<usize>()
-            + entry.raw.len()
-            + entry.expanded.len()
-            > MAX_CONFIG_BYTES * 2
-    {
-        cache.clear();
-    }
-    cache.insert(path.to_path_buf(), entry.clone());
-    Ok(entry)
+    })
 }
 
 /// Validate an editor's bare job document before replacing its config file.
@@ -390,7 +470,7 @@ fn deserialize_root(doc: Option<&toml_edit::DocumentMut>) -> Result<RootDoc, Con
 /// per the layering order "main → included").
 fn load_file(
     path: &Path,
-    state: &mut LoadState,
+    state: &mut LoadState<'_>,
     merged: &mut Option<toml_edit::DocumentMut>,
     depth: usize,
 ) -> Result<(), ConfigError> {
@@ -411,15 +491,29 @@ fn load_file(
     }
     state.stack.insert(path.to_path_buf());
 
-    state.files += 1;
-    if state.files > MAX_CONFIG_FILES {
+    let source = if state.edit.is_some() || state.connection_only {
+        path.canonicalize()
+            .map_err(|_| ConfigError::new(&file, 0, "cannot read config file"))?
+    } else {
+        path.to_path_buf()
+    };
+    state.sources.push(source);
+    if state.sources.len() > MAX_CONFIG_FILES {
         return Err(ConfigError::new(
             &file,
             0,
             "too many included files (limit 1024)",
         ));
     }
-    let cached = read_document(path, &file)?;
+    let cached = match state.edit {
+        Some((target, content)) if state.sources.last().is_some_and(|p| p == target) => {
+            if content.len() > MAX_CONFIG_BYTES {
+                return Err(ConfigError::new(&file, 0, "configuration exceeds 16 MiB"));
+            }
+            parse_document(content.to_owned(), &file, FileStamp::default())?
+        }
+        _ => read_document(path, &file)?,
+    };
     if state.bytes.saturating_add(cached.raw.len()) > MAX_CONFIG_BYTES {
         return Err(ConfigError::new(&file, 0, "configuration exceeds 16 MiB"));
     }
@@ -931,10 +1025,15 @@ fn resolve(root: &RootDoc, jobs: Vec<JobEntry>) -> Result<ResolvedConfig, Config
     let cgroup = parse_cgroup(root)?;
     let (snapshot_retention, notifications, groups, min_free_bytes) = parse_misc(root)?;
 
+    let mut worker = root.worker.clone();
+    if let Some(worker) = &mut worker {
+        worker.validate()?;
+    }
     Ok(ResolvedConfig {
         version: root.version.unwrap_or(1),
         daemon,
         api,
+        worker,
         jobs: resolved,
         proxies,
         proxy_groups,

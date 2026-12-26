@@ -20,7 +20,6 @@ use synora_core::job::{JobSpec, JobStatus};
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub picker: WorkerPicker,
-    pub proxy_probes: Arc<RwLock<std::collections::HashMap<String, netroute::ProxyProbe>>>,
 }
 
 /// Snapshot of workers for sync dispatch decisions, refreshed by the reaper
@@ -121,15 +120,10 @@ impl WorkerPicker {
     }
 }
 
-pub fn build(
-    engine: Arc<Engine>,
-    picker: WorkerPicker,
-    proxy_probes: Arc<RwLock<std::collections::HashMap<String, netroute::ProxyProbe>>>,
-) -> (Router, AppState) {
+pub fn build(engine: Arc<Engine>, picker: WorkerPicker) -> (Router, AppState) {
     let state = AppState {
         engine,
         picker: picker.clone(),
-        proxy_probes,
     };
     let authed = Router::new()
         .route("/workers/register", post(register))
@@ -1199,6 +1193,7 @@ async fn list_jobs(
         });
         out.push(JobDTO {
             name: name.clone(),
+            configured_worker: job.as_ref().and_then(|j| j.worker.clone()),
             enabled: job.as_ref().map(|j| j.enabled).unwrap_or(false),
             status: status.as_str().to_string(),
             worker: latest
@@ -1242,7 +1237,7 @@ async fn delete_job(
     axum::Extension(auth): axum::Extension<AuthUser>,
     Path(name): Path<String>,
 ) -> Result<axum::Json<serde_json::Value>, StatusCode> {
-    require(&auth, "jobs.write")?;
+    require(&auth, "jobs.delete")?;
     if name.is_empty()
         || name == "."
         || name.contains("..")
@@ -1264,20 +1259,14 @@ async fn delete_job(
     {
         return Err(StatusCode::NOT_FOUND);
     }
-    if let Some(path) = state.engine.config_path() {
-        match config::remove_job_block(&path, &name) {
-            Ok(_) => {}
-            Err(e) if e.contains("not found") => {}
-            Err(e) => {
-                tracing::error!("delete `{name}` config: {e}");
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-        }
-    }
-    state.engine.forget_job(&name).await.map_err(|e| {
-        tracing::error!("purge `{name}`: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    state
+        .engine
+        .delete_configured_job(&name)
+        .await
+        .map_err(|e| {
+            tracing::error!("purge `{name}`: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     Ok(axum::Json(serde_json::json!({"ok": true, "deleted": name})))
 }
 
@@ -1504,36 +1493,18 @@ async fn list_proxies(
     axum::Extension(auth): axum::Extension<AuthUser>,
 ) -> Result<axum::Json<serde_json::Value>, StatusCode> {
     require(&auth, "workers.read")?;
-    // Prefer the reload-updated NetRoute snapshot; fall back to the startup
-    // config (identical when no proxy/egress config exists at all).
-    let proxy_cfgs: Vec<(String, config::ProxyConfig)> = match state.engine.netroute.read() {
-        Ok(guard) => match guard.as_ref() {
-            Some(nr) => nr
-                .proxy_configs()
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            None => Vec::new(),
-        },
-        Err(_) => Vec::new(),
+    let route = state
+        .engine
+        .netroute
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(route) = route else {
+        return Ok(axum::Json(serde_json::json!({"proxies": []})));
     };
-    let proxy_cfgs = if proxy_cfgs.is_empty() && state.engine.cfg.proxies.is_empty() {
-        proxy_cfgs
-    } else if proxy_cfgs.is_empty() {
-        state
-            .engine
-            .cfg
-            .proxies
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
-    } else {
-        proxy_cfgs
-    };
-    let proxies: Vec<serde_json::Value> = proxy_cfgs
-        .iter()
+    let mut proxies: Vec<_> = route.proxy_configs().iter()
         .map(|(name, p)| {
-            let probe = state.proxy_probes.read().unwrap_or_else(|e| e.into_inner()).get(name).cloned().unwrap_or_default();
+            let probe = route.last_probe(name).unwrap_or_default();
             serde_json::json!({
                 "name": name,
                 "type": match &p.kind {
@@ -1551,6 +1522,7 @@ async fn list_proxies(
             })
         })
         .collect();
+    proxies.sort_unstable_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Ok(axum::Json(serde_json::json!({ "proxies": proxies })))
 }
 
@@ -1792,11 +1764,20 @@ retry = 0
         ] {
             assert!(engine.forget_job(name).await.is_err(), "accepted {name:?}");
         }
-        let (router, _) = build(
-            engine.clone(),
-            WorkerPicker::new(engine.clone()),
-            Arc::new(RwLock::new(HashMap::new())),
+        let (router, _) = build(engine.clone(), WorkerPicker::new(engine.clone()));
+        assert_eq!(
+            request(
+                &router,
+                "DELETE",
+                "/api/v1/jobs/test",
+                Some(&operator),
+                serde_json::Value::Null
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
         );
+        assert!(engine.job("test").is_some());
         for (credential, expected) in [(&operator, StatusCode::FORBIDDEN), (&token, StatusCode::OK)]
         {
             assert_eq!(
@@ -2006,6 +1987,21 @@ retry = 0
             .status(),
             StatusCode::OK
         );
+        let response = request(
+            &router,
+            "GET",
+            "/api/v1/jobs",
+            Some(&operator),
+            serde_json::Value::Null,
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let jobs: Vec<JobDTO> = serde_json::from_slice(&body).unwrap();
+        let job = jobs.iter().find(|j| j.name == "test").unwrap();
+        assert_eq!(job.worker.as_deref(), Some("worker"));
+        assert!(job.configured_worker.is_none());
         completion["status"] = serde_json::json!("failed");
         assert_eq!(
             request(
@@ -2168,11 +2164,7 @@ storage = "/tmp/projection-test"
                 .await
                 .unwrap();
         }
-        let (router, _) = build(
-            engine.clone(),
-            WorkerPicker::new(engine.clone()),
-            Arc::new(RwLock::new(HashMap::new())),
-        );
+        let (router, _) = build(engine.clone(), WorkerPicker::new(engine.clone()));
         engine
             .store
             .create_run("old-run", "test", Some("worker-a"), JobStatus::Queued, 0)

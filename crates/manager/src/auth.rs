@@ -23,6 +23,7 @@ pub const PERMS: &[&str] = &[
     "proxies.write",
     "jobs.read",
     "jobs.spec.read",
+    "jobs.delete",
     "jobs.write",
     "runs.manage",
     "workers.read",
@@ -122,6 +123,7 @@ mod permission_tests {
         for permission in [
             "config.reload",
             "jobs.spec.read",
+            "jobs.delete",
             "jobs.hooks.write",
             "jobs.provider.write",
             "jobs.storage.write",

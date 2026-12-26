@@ -123,13 +123,17 @@ impl RoutingSnapshot {
     }
 }
 
+struct ReloadState {
+    routing: RoutingSnapshot,
+    listeners: Option<netroute::ProxyListeners>,
+}
+
 pub struct Engine {
     pub config_gate: tokio::sync::RwLock<()>,
     /// Serializes run lifecycle and heartbeat metric projections.
     pub metrics_gate: tokio::sync::RwLock<()>,
     worker_metrics_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    reload_gate: tokio::sync::Mutex<()>,
-    routing_snapshot: std::sync::Mutex<RoutingSnapshot>,
+    reload_gate: tokio::sync::Mutex<ReloadState>,
     /// Static daemon config: NOT hot-reloadable. Reloadable job
     /// definitions live in `live_jobs`.
     pub cfg: ResolvedConfig,
@@ -222,7 +226,7 @@ impl Engine {
             job_locks.insert(j.name.clone(), Arc::new(tokio::sync::Mutex::new(())));
             live_jobs.insert(j.name.clone(), j.clone());
         }
-        let routing_snapshot = std::sync::Mutex::new(RoutingSnapshot::from_config(&cfg));
+        let routing = RoutingSnapshot::from_config(&cfg);
         let engine = Arc::new(Engine {
             cfg,
             store,
@@ -230,8 +234,10 @@ impl Engine {
             config_gate: tokio::sync::RwLock::new(()),
             metrics_gate: tokio::sync::RwLock::new(()),
             worker_metrics_locks: std::sync::Mutex::new(HashMap::new()),
-            reload_gate: tokio::sync::Mutex::new(()),
-            routing_snapshot,
+            reload_gate: tokio::sync::Mutex::new(ReloadState {
+                routing,
+                listeners: None,
+            }),
             live_jobs: std::sync::RwLock::new(live_jobs),
             job_locks: std::sync::RwLock::new(job_locks),
             global_sem: Arc::new(tokio::sync::Semaphore::new(max_concurrency)),
@@ -328,6 +334,23 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Serialize a manager deletion with reload so a stale parse cannot
+    /// re-add the job. Never purge an active job if its source is ambiguous.
+    pub async fn delete_configured_job(&self, name: &str) -> Result<(), String> {
+        let _reload = self.reload_gate.lock().await;
+        if let Some(path) = self.config_path() {
+            let job = name.to_owned();
+            let removed =
+                tokio::task::spawn_blocking(move || config::remove_job_block(&path, &job))
+                    .await
+                    .map_err(|_| "configuration edit failed".to_owned())??;
+            if removed.is_none() && self.job(name).is_some() {
+                return Err("job definition changed on disk; reload first".into());
+            }
+        }
+        self.forget_job(name).await
     }
 
     /// Drop a job from memory, metrics, logs, and every DB table.
@@ -745,11 +768,24 @@ impl Engine {
             .unwrap_or_else(|e| e.into_inner()) = Some((path, overrides));
     }
 
+    /// Only the distributed manager owns these HTTP proxy sockets.
+    pub async fn serve_manager_proxies(&self) -> Result<(), String> {
+        let mut state = self.reload_gate.lock().await;
+        let mut listeners = netroute::ProxyListeners::default();
+        listeners
+            .prepare(&state.routing.proxies)
+            .await
+            .map_err(|e| e.to_string())?
+            .commit();
+        state.listeners = Some(listeners);
+        Ok(())
+    }
+
     /// Hot reload (Yuki's `yukictl reload` convention): re-read the
     /// config, apply job/schedule changes, reject non-reloadable changes
     /// (db backend, listen address, tls, log dir) as a whole.
     pub async fn reload(&self) -> Result<usize, String> {
-        let _reload = self.reload_gate.lock().await;
+        let mut reload = self.reload_gate.lock().await;
         let (path, overrides) = self
             .config_source
             .read()
@@ -763,55 +799,50 @@ impl Engine {
 
         // Non-reloadable fields.
         let old = &self.cfg;
-        let reject = |field: &str, a: &dyn std::fmt::Debug, b: &dyn std::fmt::Debug| {
-            Err(format!(
-                "reload rejected: `{field}` is not hot-reloadable (old {a:?}, new {b:?})"
-            ))
-        };
-        if old.daemon.db != new_cfg.daemon.db {
-            return reject("daemon.db", &old.daemon.db, &new_cfg.daemon.db);
-        }
-        if old.daemon.max_concurrency != new_cfg.daemon.max_concurrency {
-            return reject(
+        // These errors reach the system journal. API tokens, database URLs
+        // and webhook credentials must stay out of rejection messages.
+        for (changed, field) in [
+            (old.daemon.db != new_cfg.daemon.db, "daemon.db"),
+            (
+                old.daemon.max_concurrency != new_cfg.daemon.max_concurrency,
                 "daemon.max_concurrency",
-                &old.daemon.max_concurrency,
-                &new_cfg.daemon.max_concurrency,
-            );
-        }
-        if old.daemon.log_dir != new_cfg.daemon.log_dir {
-            return reject(
+            ),
+            (
+                old.daemon.log_dir != new_cfg.daemon.log_dir,
                 "daemon.log_dir",
-                &old.daemon.log_dir,
-                &new_cfg.daemon.log_dir,
-            );
-        }
-        if old.api != new_cfg.api {
-            return reject("api", &old.api, &new_cfg.api);
-        }
-        if old.storages != new_cfg.storages {
-            return reject("storage", &old.storages, &new_cfg.storages);
-        }
-        if old.cgroup != new_cfg.cgroup {
-            return reject("cgroup", &old.cgroup, &new_cfg.cgroup);
-        }
-        if old.snapshot_retention != new_cfg.snapshot_retention {
-            return reject(
+            ),
+            (old.api != new_cfg.api, "api"),
+            (old.storages != new_cfg.storages, "storage"),
+            (old.cgroup != new_cfg.cgroup, "cgroup"),
+            (
+                old.snapshot_retention != new_cfg.snapshot_retention,
                 "snapshot.retention",
-                &old.snapshot_retention,
-                &new_cfg.snapshot_retention,
-            );
-        }
-        if old.min_free_bytes != new_cfg.min_free_bytes {
-            return reject(
+            ),
+            (
+                old.min_free_bytes != new_cfg.min_free_bytes,
                 "storage.min_free_bytes",
-                &old.min_free_bytes,
-                &new_cfg.min_free_bytes,
-            );
-        }
-        if old.notifications != new_cfg.notifications {
-            return reject("notification", &old.notifications, &new_cfg.notifications);
+            ),
+            (old.notifications != new_cfg.notifications, "notification"),
+        ] {
+            if changed {
+                return Err(format!("reload rejected: `{field}` is not hot-reloadable"));
+            }
         }
 
+        let routing = RoutingSnapshot::from_config(&new_cfg);
+        let pending = if reload.routing.proxies != routing.proxies {
+            match reload.listeners.as_mut() {
+                Some(listeners) => Some(
+                    listeners
+                        .prepare(&routing.proxies)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
         let _guard = self.config_gate.write().await;
         let _metrics = self.metrics_gate.write().await;
         let changed_jobs: Vec<_> = new_cfg
@@ -875,23 +906,19 @@ impl Engine {
                 )
                 .await;
         }
-        let routing = RoutingSnapshot::from_config(&new_cfg);
-        {
-            let mut previous = self
-                .routing_snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if *previous != routing {
-                *self.netroute.write().unwrap_or_else(|e| e.into_inner()) =
-                    netroute::NetRoute::build_optional(
-                        &new_cfg.proxies,
-                        &new_cfg.proxy_groups,
-                        &new_cfg.egresses,
-                        &new_cfg.egress_groups,
-                        new_cfg.daemon.default_proxy.as_deref(),
-                    );
-                *previous = routing;
-            }
+        if let Some(plan) = pending {
+            plan.commit();
+        }
+        if reload.routing != routing {
+            *self.netroute.write().unwrap_or_else(|e| e.into_inner()) =
+                netroute::NetRoute::build_optional(
+                    &new_cfg.proxies,
+                    &new_cfg.proxy_groups,
+                    &new_cfg.egresses,
+                    &new_cfg.egress_groups,
+                    new_cfg.daemon.default_proxy.as_deref(),
+                );
+            reload.routing = routing;
         }
         let changed = changed_jobs.len() + removed.len();
         let _ = self

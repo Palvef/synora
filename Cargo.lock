@@ -500,6 +500,7 @@ dependencies = [
  "time-tz",
  "toml",
  "toml_edit",
+ "url",
 ]
 
 [[package]]
@@ -3414,7 +3415,6 @@ dependencies = [
  "api",
  "config",
  "crossterm",
- "glob",
  "netroute",
  "ratatui",
  "serde_json",
@@ -3423,6 +3423,7 @@ dependencies = [
  "tokio",
  "toml",
  "toml_edit",
+ "unicode-width",
 ]
 
 [[package]]
@@ -3922,12 +3923,10 @@ dependencies = [
  "engine",
  "netroute",
  "provider",
- "serde",
  "serde_json",
  "synora-core",
  "tokio",
  "tokio-util",
- "toml",
  "tracing",
  "tracing-subscriber",
 ]

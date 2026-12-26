@@ -148,7 +148,7 @@ enum JobCmd {
         #[arg(short = 'n', long, default_value_t = 50)]
         lines: usize,
     },
-    /// Remove a job from the config (writes the change, then reloads)
+    /// Remove the job configuration, run history and logs through the manager
     Delete { job: String },
 }
 
@@ -533,48 +533,21 @@ fn cmd_logs(job: String, lines: usize, config: Option<PathBuf>) -> Result<(), St
     Ok(())
 }
 
-/// Remove a `[[jobs]]` entry from every file in the include tree, then
-/// ask the manager to purge every DB row for that job.
+/// Let the manager authorize and apply both changes against its active config.
 async fn cmd_delete_job(job: String, config: Option<PathBuf>) -> Result<(), String> {
-    if !valid_job_name(&job) {
+    if !valid_job_name(&job) || job.contains('/') {
         return Err(format!("invalid job name `{job}`"));
-    }
-    let path = find_config(config.clone())?;
-    match config::remove_job_block(&path, &job) {
-        Ok(files) => {
-            for f in files {
-                println!("removed job `{job}` from {}", f.display());
-            }
-        }
-        Err(e) => println!("config: {e}"),
     }
     let (url, token) = manager_creds(config, None, None)?;
     let client = api::Client::new(&url, &token).map_err(|e| e.to_string())?;
-    match client.delete_job(&job).await {
-        Ok(()) => println!("purged job `{job}` from manager database"),
-        Err(e) => {
-            return Err(format!(
-                "config updated but manager purge failed: {e} (is synora-manager running?)"
-            ));
-        }
-    }
+    client.delete_job(&job).await.map_err(|e| e.to_string())?;
+    println!("removed job `{job}` and its history");
     Ok(())
 }
 
-/// Remove a `[proxy.<name>]` section from the main config, then reload.
+/// Edit only the active table. An explicit reload applies it.
 fn cmd_delete_proxy(name: String, config: Option<PathBuf>) -> Result<(), String> {
-    let path = find_config(config)?;
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let marker = format!("[proxy.{name}]");
-    let Some(start) = text.find(&marker) else {
-        return Err(format!("proxy `{name}` not found in {}", path.display()));
-    };
-    let end = text[start..]
-        .find("\n[")
-        .map(|i| start + i)
-        .unwrap_or(text.len());
-    let new_text = format!("{}{}", &text[..start], &text[end..]);
-    std::fs::write(&path, new_text).map_err(|e| e.to_string())?;
+    let path = config::remove_proxy(&find_config(config)?, &name)?;
     println!(
         "removed proxy `{name}` from {} (reload to apply)",
         path.display()
@@ -676,45 +649,17 @@ fn cmd_snapshot_rollback(
     Ok(())
 }
 
-fn manager_url_from_listen(listen: impl std::fmt::Display) -> String {
-    // `api.listen = 0.0.0.0:9290` is a bind address, not a client URL.
-    let listen = listen.to_string();
-    let rewritten = listen
-        .replacen("0.0.0.0:", "127.0.0.1:", 1)
-        .replacen("[::]:", "127.0.0.1:", 1)
-        .replacen(":::", "127.0.0.1:", 1);
-    if rewritten.starts_with("http://") || rewritten.starts_with("https://") {
-        rewritten
-    } else {
-        format!("http://{rewritten}")
-    }
-}
-
 /// Resolve manager URL + token from flags or the config's api section.
 fn manager_creds(
     config: Option<PathBuf>,
     manager: Option<String>,
     token: Option<String>,
 ) -> Result<(String, String), String> {
-    let (url, token) = match (manager, token) {
-        (Some(u), Some(t)) => (u, t), // fully explicit: no config file needed
-        (manager, token) => {
-            let api = ConfigLoader::load_api(&find_config(config)?).map_err(|e| e.to_string())?;
-            let url = match manager {
-                Some(u) => u,
-                None => manager_url_from_listen(api.listen),
-            };
-            let token =
-                match token {
-                    Some(t) => t,
-                    None => api.tokens.first().map(|t| t.token.clone()).ok_or(
-                        "no api token configured (set one in [api.tokens] or pass --token)",
-                    )?,
-                };
-            (url, token)
-        }
-    };
-    Ok((url, token))
+    if let (Some(url), Some(token)) = (&manager, &token) {
+        return Ok((url.clone(), token.clone()));
+    }
+    let api = ConfigLoader::load_api(&find_config(config)?).map_err(|e| e.to_string())?;
+    api.client_credentials(manager, token)
 }
 
 async fn cmd_worker_list(
@@ -865,21 +810,49 @@ async fn wait_sighup() {
 
 #[cfg(test)]
 mod tests {
-    use super::manager_url_from_listen;
+    #[tokio::test]
+    async fn deletion_requires_the_manager_before_changing_disk() {
+        let path =
+            std::env::temp_dir().join(format!("synora-cli-{}.toml", synora_core::RunId::new()));
+        let original = "[[jobs]]\nname='keep'\nprovider='script'\ncommand='true'\nschedule='manual'\nstorage='/repo'\n";
+        std::fs::write(&path, original).unwrap();
+        assert!(super::cmd_delete_job("keep".into(), Some(path.clone()))
+            .await
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn manager_override_does_not_forward_the_local_token() {
+        let path =
+            std::env::temp_dir().join(format!("synora-cli-{}.toml", synora_core::RunId::new()));
+        std::fs::write(&path,"[api]\nlisten='0.0.0.0:9191'\n[[api.tokens]]\nname='local'\nrole='viewer'\ntoken='test-local-credential-123456789123456789'\n").unwrap();
+        assert!(super::manager_creds(Some(path.clone()), None, None).is_ok());
+        let remote = Some("https://other.example".to_owned());
+        assert!(super::manager_creds(Some(path.clone()), remote.clone(), None).is_err());
+        assert_eq!(
+            super::manager_creds(Some(path.clone()), remote, Some("explicit".into()))
+                .unwrap()
+                .1,
+            "explicit"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn manager_url_from_listen_rewrites_wildcard() {
-        assert_eq!(
-            manager_url_from_listen("0.0.0.0:9290"),
-            "http://127.0.0.1:9290"
-        );
-        assert_eq!(
-            manager_url_from_listen("[::]:9290"),
-            "http://127.0.0.1:9290"
-        );
-        assert_eq!(
-            manager_url_from_listen("127.0.0.1:9290"),
-            "http://127.0.0.1:9290"
-        );
+        for (listen, expected) in [
+            ("0.0.0.0:9290", "http://127.0.0.1:9290"),
+            ("[::]:9290", "http://[::1]:9290"),
+            ("127.0.0.1:9290", "http://127.0.0.1:9290"),
+        ] {
+            let path =
+                std::env::temp_dir().join(format!("synora-cli-{}.toml", synora_core::RunId::new()));
+            std::fs::write(&path, format!("[api]\nlisten='{listen}'\n")).unwrap();
+            let api = config::ConfigLoader::load_api(&path).unwrap();
+            assert_eq!(api.local_url(), expected);
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }

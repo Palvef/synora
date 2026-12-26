@@ -32,10 +32,8 @@ Synora 是一个用 Rust 编写的**镜像同步引擎**：统一管理「什么
 - **代理与出口**：http / socks5h / command / direct；延迟 + 出口 IP 探测；
   默认 Cloudflare 出口；镜像同步默认本机直连，可指定 ipv4/ipv6 与 bind 地址
 - **cgroup v2 资源限制**（memory.max / cpu.max）与 Docker 资源限制
-- **热重载**：SIGHUP / `synora reload` / API；**变更的 job 自动补跑一次**
-- **TUI 控制台**：任务列表（搜索过滤）、任务详情（最近运行/耗时/大小/错误）、
-  日志跟随选中任务、Worker 面板、代理面板（**自动注册 CF One / WARP**、手动添加代理）、
-  新建任务（provider/调度可选可手输）
+- **热重载** 支持 SIGHUP、`synora reload` 和 API。仅应用新增、变更及移除的任务，保留未变更任务的调度时间，重载不触发补跑。
+- **TUI 控制台** 运行 `synora tui`，按 `?` 查看键位。按 `f` 查异常，`a` 看运行中，`p` 看排队，`/` 搜索，`Enter` 查看运行记录，`l` 跟踪最新日志。Worker 和代理均有独立列表。本机管理员可编辑任务和配置文件。
 - **REST API**：Bearer token + RBAC；明文或 TLS/mTLS（tunasync 模式：manager 可选
   `ssl_cert/ssl_key`，worker 配 `ca_cert`）
 - **监控**：Prometheus 指标 + Grafana 面板（任务状态/成功与否/失败/重试/耗时/带宽/
@@ -95,7 +93,7 @@ Grafana 面板模板：`deploy/grafana-synora.json`（导入后选择 Prometheus
 ## REST API
 
 所有端点位于 `/api/v1`，`Authorization: Bearer <token>`；角色 admin / operator /
-viewer，权限键 `jobs.read` / `jobs.spec.read` / `jobs.write` / `runs.manage` / `workers.read` /
+viewer，权限键 `jobs.read` / `jobs.spec.read` / `jobs.write` / `jobs.delete` / `runs.manage` / `workers.read` /
 `workers.write` / `logs.read`。
 
 | 方法 | 路径 | 用途 |
@@ -107,6 +105,7 @@ viewer，权限键 `jobs.read` / `jobs.spec.read` / `jobs.write` / `runs.manage`
 | POST | `/runs/{id}/complete` | 回写结果 |
 | POST | `/workers/{id}/retire`（兼容 `/drain`） / DELETE `/workers/{id}` | 停接新任务 / 注销 |
 | GET | `/jobs` | 任务列表 |
+| DELETE | `/jobs/{name}` | 删除任务配置、历史和日志，需要 `jobs.delete`，默认仅 admin 可用 |
 | POST | `/jobs/{name}/run` / `/jobs/{name}/stop` | 触发 / 取消 |
 | GET | `/jobs/{name}/history` / `/jobs/{name}/logs?tail=` | 历史 / 日志 |
 | GET | `/workers` / `/proxies` | worker / 代理（延迟+出口 IP） |

@@ -1041,6 +1041,19 @@ async fn reload_is_incremental_and_never_dispatches_catchup_runs() {
     assert!(engine.job("b").is_none());
     assert_eq!(engine.reload().await.unwrap(), 0);
     let before = engine.job("a").unwrap();
+    let secret = synora_core::RunId::new().to_string();
+    write(
+        &dir,
+        "synora.toml",
+        &format!(
+            "{}\n[[api.tokens]]\nname='admin'\nrole='admin'\ntoken='{secret}'\n",
+            config_text(&dir)
+        ),
+    );
+    let rejected = engine.reload().await.unwrap_err();
+    assert!(rejected.contains("api"));
+    assert!(!rejected.contains(&secret));
+    write(&dir, "synora.toml", &config_text(&dir));
     write(
         &dir,
         "jobs/a.toml",

@@ -63,7 +63,7 @@ to TUNA and to the authors and maintainers of these projects.
   much fails instead of being kept (rsync also gets `--max-delete=N`).
 - **Proxies & egress**: http / socks5h / command / direct with latency and
   egress-IP probing (default Cloudflare egress), per-job direct sync with
-  ipv4/ipv6 and bind-address selection; TUI auto-registers CF One / WARP.
+  IPv4/IPv6 and bind-address selection. Register CF One / WARP explicitly on the Proxies page.
 - **cgroup v2 limits** per run (memory.max / cpu.max) plus docker resource flags.
 - **tunasync.json compatibility**: the manager serves TUNA/mirror-web
   `tunasync.json` (bare array, `success`/`syncing`/`failed`/`paused`,
@@ -78,7 +78,12 @@ to TUNA and to the authors and maintainers of these projects.
 - **Observability**: Prometheus metrics, per-run log files, events table, TUI.
   Run logs use `<job>_YYYY-MM-DD_HH_MM.log` in UTC; repeated starts in the same
   minute add `_2`, `_3`, etc. `current.log` points to the latest run. The TUI
-  displays logs chronologically and follows the tail; PgUp/PgDn browse history.
+  follows the latest 200 lines in chronological order. Page Up pauses the view.
+  Press `End` to follow live output, `w` to wrap lines or `/` to filter.
+- **Console**: start `synora tui`, then press `?` for keys. Use `f` for jobs needing
+  attention, `a` for active jobs and `p` for pending work. Open a job and select a
+  run to inspect its message. Press `l` to view the latest job log. Local admins
+  can use `F6` and `Ctrl+P` to find a config file and `Ctrl+S` to validate and save it.
 - **Config**: TOML with `include` (glob/nested/cycle-detected), `${VAR}`
   expansion, `file:line` validation via `synora check`.
 - **Migration**: `scripts/tunasync2synora.py` and `scripts/yuki2synora.py`
@@ -188,7 +193,7 @@ scripts_image = "ghcr.io/palvef/synora-scripts:latest"  # git/script runtime (al
 ## REST API
 
 All endpoints under `/api/v1`, `Authorization: Bearer <token>`. Roles:
-admin / operator / viewer; permission keys: `jobs.read`, `jobs.spec.read`, `jobs.write`,
+admin / operator / viewer; permission keys: `jobs.read`, `jobs.spec.read`, `jobs.write`, `jobs.delete`,
 `runs.manage`, `workers.read`, `workers.write`, `logs.read`.
 
 | Method | Path | Permission | Purpose |
@@ -199,8 +204,9 @@ admin / operator / viewer; permission keys: `jobs.read`, `jobs.spec.read`, `jobs
 | POST | `/runs/{id}/complete` | runs.manage | success / success_with_warnings / failed / cancelled report |
 | POST | `/workers/{id}/retire` (alias `/drain`) | workers.write | stop accepting new runs |
 | DELETE | `/workers/{id}` | workers.write | unregister (only when idle) |
-| GET | `/jobs` | jobs.read | jobs with status/next_run/size |
+| GET | `/jobs` | jobs.read | status, schedule, size, last worker and configured_worker |
 | GET | `/jobs/{name}/spec` | jobs.spec.read | full job configuration including environment and commands (admin by default) |
+| DELETE | `/jobs/{name}` | jobs.delete | remove configuration, history and logs (admin by default) |
 | POST | `/jobs/{name}/run` | jobs.write | trigger a run now |
 | POST | `/jobs/{name}/stop` | jobs.write | cancel (worker cancels on next heartbeat) |
 | GET | `/jobs/{name}/history` | jobs.read | run history |

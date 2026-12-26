@@ -655,3 +655,27 @@ fn client_settings_ignore_invalid_jobs_but_full_load_rejects_them() {
     );
     assert!(load(&dir).is_err());
 }
+
+#[test]
+fn worker_edits_are_checked_before_replacing_a_working_configuration() {
+    let dir = temp_dir("worker-editor");
+    let path = dir.join("worker.toml");
+    let original = "[worker]\nmanager='http://127.0.0.1:9290'\ntoken='example-private-token'\n";
+    write(&dir, "worker.toml", original);
+    let valid = ConfigLoader::load(&path, &CliOverrides::default()).unwrap();
+    for candidate in [
+        String::new(),
+        original.replace("token", "other"),
+        original.replace("example-private-token", "  "),
+        original.replace("127.0.0.1", "user:example-private-token@127.0.0.1"),
+        original.replace("http://", "file://"),
+        format!("{original}max_concurrency=0\n"),
+        format!("{original}max_concurrency='example-private-token'\n"),
+    ] {
+        let err = config::save_edit(&path, &path, original, &candidate).unwrap_err();
+        assert!(!err.contains("example-private-token"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+    assert!(!format!("{valid:?}").contains("example-private-token"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

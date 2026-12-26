@@ -15,7 +15,11 @@ pub struct JobDTO {
     pub name: String,
     pub enabled: bool,
     pub status: String,
+    /// Last worker, falling back to the configured target for jobs without a run.
     pub worker: Option<String>,
+    /// Current scheduling target. None means automatic selection.
+    #[serde(default)]
+    pub configured_worker: Option<String>,
     pub provider: String,
     pub upstream: Option<String>,
     pub storage_path: String,
