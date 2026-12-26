@@ -14,7 +14,8 @@
 
 | 配置项 | 类型 | 默认 | 说明 |
 |---|---|---|---|
-| `log_dir` | `string` | `/var/log/synora` | 运行日志目录（每 job 一个子目录，`current.log` + 按日归档）。pid 文件在 `/run/synora/`，不在 log_dir |
+| `log_dir` | `string` | `/var/log/synora` | 每个任务单独存放日志，`current.log` 指向最新的 `<job>_YYYY-MM-DD_HH_MM.log`。保留最近 20 份运行日志。pid 文件在 `/run/synora/` |
+| `run_retention_days` | `int` | 180 | 从运行结束起保留的天数，0 表示永久保留。Manager 和单机守护进程启动时及每小时检查，分批删除已过期的运行记录、数据库日志副本和关联事件。旧记录缺少结束时间时依次参考租约到期、启动、创建时间。排队、执行中、等待重试的任务和磁盘日志不受影响。修改需重启守护进程 |
 | `default_proxy` | `string` | — | 探测/工具流量的默认出口代理名（探测走代理，镜像同步默认本机直连） |
 
 ### `[daemon.db]`

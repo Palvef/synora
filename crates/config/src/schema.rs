@@ -123,6 +123,7 @@ impl WorkerConfig {
 pub struct DaemonDoc {
     #[serde(default = "default_max_concurrency")]
     pub max_concurrency: u32,
+    pub run_retention_days: Option<u32>,
     #[serde(default)]
     pub db: DbDoc,
     #[serde(default = "default_log_dir")]

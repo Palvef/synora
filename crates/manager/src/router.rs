@@ -1326,16 +1326,34 @@ async fn job_spec(
         .ok_or(StatusCode::NOT_FOUND)
 }
 
+#[derive(serde::Deserialize)]
+struct HistoryQuery {
+    limit: Option<u32>,
+    before: Option<i64>,
+    before_id: Option<String>,
+}
+
 async fn history(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthUser>,
     Path(name): Path<String>,
+    Query(query): Query<HistoryQuery>,
 ) -> Result<axum::Json<Vec<RunDTO>>, StatusCode> {
     require(&auth, "jobs.read")?;
+    let limit = query.limit.unwrap_or(api::HISTORY_PAGE_SIZE);
+    if !(1..=100).contains(&limit)
+        || (query.before.is_none() && query.before_id.is_some())
+        || query.before_id.as_ref().is_some_and(|id| id.len() > 128)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let before = query
+        .before
+        .map(|ts| (ts, query.before_id.as_deref().unwrap_or_default()));
     let runs = state
         .engine
         .store
-        .run_history(&name, 20)
+        .run_history_before(&name, limit, before)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(axum::Json(runs.into_iter().map(run_dto).collect()))
@@ -1778,6 +1796,26 @@ retry = 0
             StatusCode::FORBIDDEN
         );
         assert!(engine.job("test").is_some());
+        for (query, expected) in [
+            ("limit=21", StatusCode::OK),
+            ("limit=0", StatusCode::BAD_REQUEST),
+            ("limit=101", StatusCode::BAD_REQUEST),
+            ("before_id=invalid", StatusCode::BAD_REQUEST),
+            ("before=2026-02-29", StatusCode::BAD_REQUEST),
+        ] {
+            assert_eq!(
+                request(
+                    &router,
+                    "GET",
+                    &format!("/api/v1/jobs/test/history?{query}"),
+                    Some(&operator),
+                    serde_json::Value::Null
+                )
+                .await
+                .status(),
+                expected
+            );
+        }
         for (credential, expected) in [(&operator, StatusCode::FORBIDDEN), (&token, StatusCode::OK)]
         {
             assert_eq!(

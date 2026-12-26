@@ -82,7 +82,8 @@ to TUNA and to the authors and maintainers of these projects.
   Press `End` to follow live output, `w` to wrap lines or `/` to filter.
 - **Console**: start `synora tui`, then press `?` for keys. Use `f` for jobs needing
   attention, `a` for active jobs and `p` for pending work. Open a job and select a
-  run to inspect its message. Press `l` to view the latest job log. Local admins
+  run to inspect its message. In history use ←/→ for newer/older pages, `/` to
+  jump to a UTC date and `Home` for the latest page. Press `l` to view the latest job log. Local admins
   can use `F6` and `Ctrl+P` to find a config file and `Ctrl+S` to validate and save it.
 - **Config**: TOML with `include` (glob/nested/cycle-detected), `${VAR}`
   expansion, `file:line` validation via `synora check`.
@@ -120,11 +121,20 @@ synora tui -c config/synora.toml         # terminal console
 
 ## Configuration
 
+The manager and standalone daemon check run history at startup and hourly.
+Completed runs expire after 180 days by default, counted from the end of
+the run. Jobs waiting for a worker or a retry and active runs are kept.
+Expiry removes associated database log copies and run events in small
+transactions. Disk logs and snapshots keep their own rotation settings.
+To keep history indefinitely, set `run_retention_days = 0` before upgrading.
+Changes to this setting require restarting the manager or standalone daemon.
+
 ```toml
 include = ["jobs/*.toml"]        # globs, nesting, cycle detection
 
 [daemon]
 max_concurrency = 16
+run_retention_days = 180
 log_dir = "/var/log/synora"
 
 [daemon.db]
@@ -209,7 +219,7 @@ admin / operator / viewer; permission keys: `jobs.read`, `jobs.spec.read`, `jobs
 | DELETE | `/jobs/{name}` | jobs.delete | remove configuration, history and logs (admin by default) |
 | POST | `/jobs/{name}/run` | jobs.write | trigger a run now |
 | POST | `/jobs/{name}/stop` | jobs.write | cancel (worker cancels on next heartbeat) |
-| GET | `/jobs/{name}/history` | jobs.read | run history |
+| GET | `/jobs/{name}/history` | jobs.read | Newest first. `limit` defaults to 20 (1–100). For the next page pass the last row's `created_at` as `before` and `id` as `before_id`. A Unix timestamp alone selects earlier runs. |
 | GET | `/jobs/{name}/logs?tail=200` | logs.read | tail of current.log |
 | GET | `/workers` | workers.read | worker list |
 | POST | `/reload` | config.reload | hot-reload config |

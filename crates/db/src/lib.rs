@@ -4,6 +4,7 @@
 
 pub mod migrator;
 pub mod pg;
+mod retention;
 pub mod sqlite;
 pub mod store;
 

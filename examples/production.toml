@@ -3,6 +3,7 @@
 include = ["/etc/synora/jobs/*.toml"]
 
 [daemon]
+run_retention_days = 180
 log_dir = "/var/log/synora"
 default_proxy = "cf-warp"          # 探测/工具流量走 CF 出口；镜像同步默认本机直连
 

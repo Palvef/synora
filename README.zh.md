@@ -33,7 +33,8 @@ Synora 是一个用 Rust 编写的**镜像同步引擎**：统一管理「什么
   默认 Cloudflare 出口；镜像同步默认本机直连，可指定 ipv4/ipv6 与 bind 地址
 - **cgroup v2 资源限制**（memory.max / cpu.max）与 Docker 资源限制
 - **热重载** 支持 SIGHUP、`synora reload` 和 API。仅应用新增、变更及移除的任务，保留未变更任务的调度时间，重载不触发补跑。
-- **TUI 控制台** 运行 `synora tui`，按 `?` 查看键位。按 `f` 查异常，`a` 看运行中，`p` 看排队，`/` 搜索，`Enter` 查看运行记录，`l` 跟踪最新日志。Worker 和代理均有独立列表。本机管理员可编辑任务和配置文件。
+- **运行记录** Manager 和单机守护进程在启动时及每小时检查一次。已结束记录默认从结束时算起保留 180 天，过期记录及其数据库日志副本和关联事件分批清理。排队、执行中和等待重试的任务不受影响。磁盘日志和快照仍按各自策略保留。若要永久保留，请在升级前在 `[daemon]` 下设置 `run_retention_days = 0`。修改后需重启 Manager 或单机守护进程。
+- **TUI 控制台** 运行 `synora tui`，按 `?` 查看键位。按 `f` 查异常，`a` 看运行中，`p` 看排队，`/` 搜索，`Enter` 查看运行记录，`l` 跟踪最新日志。在运行记录中用左右方向键翻页，按 `/` 输入 UTC 日期（`YYYY-MM-DD`）可定位到当天及更早的记录，按 `Home` 回到最新一页。Worker 和代理均有独立列表。本机管理员可编辑任务和配置文件。
 - **REST API**：Bearer token + RBAC；明文或 TLS/mTLS（tunasync 模式：manager 可选
   `ssl_cert/ssl_key`，worker 配 `ca_cert`）
 - **监控**：Prometheus 指标 + Grafana 面板（任务状态/成功与否/失败/重试/耗时/带宽/

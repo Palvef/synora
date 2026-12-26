@@ -61,6 +61,8 @@ fn start_action<F, T, E, C>(
     });
 }
 
+type HistoryCursor = (i64, String);
+
 /// Snapshot of the world for one render pass.
 #[derive(Default, Clone)]
 struct Snapshot {
@@ -73,6 +75,7 @@ struct Snapshot {
     spec_job: Option<String>,
     history: Vec<api::RunDTO>,
     history_job: Option<String>,
+    history_before: Option<HistoryCursor>,
     /// Full job spec (structured editor) + its editable field view.
     spec_json: Option<serde_json::Value>,
     spec_fields: Vec<(String, String)>,
@@ -105,6 +108,7 @@ enum Input {
     #[default]
     None,
     Search,
+    HistoryDate,
     FindLog,
     FindSetting,
     Confirm(Confirmation),
@@ -190,6 +194,7 @@ struct App {
     proxy_id: Option<String>,
     history_id: Option<String>,
     history_state: TableState,
+    history_pages: Vec<HistoryCursor>,
     proxies_state: TableState,
     page: usize,
     log_source: Option<String>,
@@ -1120,7 +1125,7 @@ impl Drop for TerminalRestore {
 enum Panel {
     Proxies,
     Logs(String),
-    Detail(String),
+    Detail(String, Option<HistoryCursor>),
 }
 
 impl Snapshot {
@@ -1150,7 +1155,10 @@ impl App {
     fn panel(&self) -> Option<Panel> {
         match self.mode {
             Mode::Logs if self.log_paused.is_none() => self.selected_name.clone().map(Panel::Logs),
-            Mode::JobDetail => self.selected_name.clone().map(Panel::Detail),
+            Mode::JobDetail => self
+                .selected_name
+                .clone()
+                .map(|job| Panel::Detail(job, self.history_pages.last().cloned())),
             Mode::Proxies | Mode::SpecEdit => Some(Panel::Proxies),
             _ => None,
         }
@@ -1195,10 +1203,20 @@ async fn refresh_panel(client: &Client, snap: &Mutex<Snapshot>, panel: &Panel) {
                 current.revision = current.revision.wrapping_add(1);
             }
         }),
-        Panel::Detail(job) => request(client.job_history(job)).await.map(|history| {
+        Panel::Detail(job, before) => request(client.job_history_page(
+            job,
+            api::HISTORY_PAGE_SIZE + 1,
+            before.as_ref().map(|(ts, id)| (*ts, id.as_str())),
+        ))
+        .await
+        .map(|history| {
             let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
-            if current.history_job.as_ref() != Some(job) || current.history != history {
+            if current.history_job.as_ref() != Some(job)
+                || current.history_before != *before
+                || current.history != history
+            {
                 current.history_job = Some(job.clone());
+                current.history_before.clone_from(before);
                 current.history = history;
                 current.revision = current.revision.wrapping_add(1);
             }
@@ -1529,6 +1547,12 @@ pub fn run(
                             Input::Search => {
                                 app.search = buf.trim().to_string();
                                 app.previous_job = None;
+                            }
+                            Input::HistoryDate => {
+                                if let Err(message) = app.history_date(buf.trim()) {
+                                    app.notice = Some(message.into());
+                                    app.input_text(Input::HistoryDate, buf);
+                                }
                             }
                             Input::FindSetting => {
                                 if let Some(i) = choice {
@@ -2066,6 +2090,9 @@ pub fn run(
             KeyCode::Char('/') if app.mode == Mode::Logs => {
                 app.input_text(Input::FindLog, app.log_search.clone())
             }
+            KeyCode::Char('/') if app.mode == Mode::JobDetail => {
+                app.input_text(Input::HistoryDate, String::new())
+            }
             KeyCode::Enter if app.mode == Mode::Workers => {
                 if let Some(worker) = app.worker_id.clone() {
                     app.clear_filters();
@@ -2077,7 +2104,7 @@ pub fn run(
                 if let Some(run) = app
                     .history_state
                     .selected()
-                    .and_then(|i| snap_view.history_for(app.selected_name.as_deref()).get(i))
+                    .and_then(|i| snap_view.history_for(&app).get(i))
                 {
                     app.input = Input::Run(Box::new(run.clone()), 0);
                 }
@@ -2645,6 +2672,39 @@ mod block_tests {
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
+    #[test]
+    fn history_paging_hides_stale_responses_and_resets_on_job_change() {
+        let mut app = App::new(None);
+        let mut snap = jobs(&["a", "b"]);
+        app.reconcile_selection(&snap);
+        app.open_mode(Mode::JobDetail, &snap);
+        snap.history_job = Some("a".into());
+        snap.history = (0..21).map(|i| serde_json::from_value(serde_json::json!({
+            "id":format!("id-{i}"),"job_id":"a","status":"success","created_at":200-i,"retry_count":0
+        })).unwrap()).collect();
+        app.reconcile_selection(&snap);
+        assert_eq!(snap.history_for(&app).len(), 20);
+        app.navigate(&snap, KeyCode::Right);
+        assert_eq!(app.history_pages, [(181, "id-19".to_owned())]);
+        assert!(snap.history_for(&app).is_empty());
+        app.navigate(&snap, KeyCode::Right);
+        assert_eq!(app.history_pages.len(), 1);
+        app.navigate(&snap, KeyCode::Left);
+        assert_eq!(snap.history_for(&app).len(), 20);
+        assert!(app.history_date("2026-02-29").is_err());
+        assert!(app.history_pages.is_empty());
+        app.history_date("2024-02-29").unwrap();
+        assert_eq!(app.history_pages, [(1709251200, String::new())]);
+        assert!(screen(&mut app, &snap, 80, 20).contains("Loading runs"));
+        app.navigate(&snap, KeyCode::Home);
+        assert!(app.history_pages.is_empty());
+        app.navigate(&snap, KeyCode::Right);
+        app.move_job(&snap, true);
+        app.reconcile_selection(&snap);
+        assert!(app.history_pages.is_empty());
+        assert!(snap.history_for(&app).is_empty());
+    }
+
     fn jobs(names: &[&str]) -> Snapshot {
         Snapshot {
             jobs: names

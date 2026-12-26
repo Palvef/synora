@@ -1047,19 +1047,53 @@ impl Store {
         Ok(rows.iter().map(|r| run_row(r)).collect())
     }
 
+    /// Dispatch policy must survive expiration of a job's last run. Prefer
+    /// the same ordering as history, then fall back to the stored job state.
+    pub async fn dispatch_status(&self, job_name: &str) -> DbResult<Option<JobStatus>> {
+        let rows = self
+            .db
+            .query(
+                "SELECT COALESCE(
+                (SELECT status FROM job_runs WHERE job_id = jobs.name
+                 ORDER BY created_at DESC, id DESC LIMIT 1),
+                jobs.status) AS status FROM jobs WHERE name = ?",
+                &[job_name.into()],
+            )
+            .await?;
+        Ok(rows
+            .first()
+            .and_then(|row| cell(row, "status"))
+            .and_then(DbValue::as_str)
+            .map(JobStatus::from_db))
+    }
+
     /// Run history for one job, newest first (by creation time only —
     /// priority must not reorder history).
     pub async fn run_history(&self, job_name: &str, limit: u32) -> DbResult<Vec<RunRow>> {
-        let sql = "SELECT id, job_id, worker_id, status, lease_token, retry_count, next_retry_at, created_at,
-                          started_at, finished_at, duration_secs, exit_code, message
-                   FROM job_runs WHERE job_id = ? ORDER BY created_at DESC, id DESC LIMIT ?";
-        let rows = self
-            .db
-            .query(sql, &[job_name.into(), (limit as i64).into()])
-            .await?;
-        let mut v: Vec<RunRow> = rows.iter().map(|r| run_row(r)).collect();
-        v.truncate(limit as usize);
-        Ok(v)
+        self.run_history_before(job_name, limit, None).await
+    }
+
+    /// Seek on idx_runs_job so inserts and expiry do not shift later pages.
+    pub async fn run_history_before(
+        &self,
+        job_name: &str,
+        limit: u32,
+        before: Option<(i64, &str)>,
+    ) -> DbResult<Vec<RunRow>> {
+        let mut sql = String::from(
+            "SELECT id, job_id, worker_id, status, lease_token, retry_count,
+            next_retry_at, created_at, started_at, finished_at, duration_secs, exit_code, message
+            FROM job_runs WHERE job_id = ?",
+        );
+        let mut params = vec![job_name.into()];
+        if let Some((ts, id)) = before {
+            sql.push_str(" AND (created_at, id) < (?, ?)");
+            params.extend([Param::Int(ts), id.into()]);
+        }
+        sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+        params.push(i64::from(limit).into());
+        let rows = self.db.query(&sql, &params).await?;
+        Ok(rows.iter().map(|r| run_row(r)).collect())
     }
 
     /// Latest runs for all jobs in one query (also used by the operator API).

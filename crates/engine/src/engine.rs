@@ -547,26 +547,24 @@ impl Engine {
         if !job.enabled {
             return Err(format!("job `{job_name}` is disabled"));
         }
-        if !forced && matches!(job.on_worker_lost, synora_core::OnWorkerLost::Fail) {
-            let runs = self
+        if !forced
+            && matches!(job.on_worker_lost, synora_core::OnWorkerLost::Fail)
+            && self
                 .store
-                .run_history(job_name, 1)
+                .dispatch_status(job_name)
                 .await
-                .map_err(|e| e.to_string())?;
-            if runs
-                .first()
-                .is_some_and(|run| run.status == JobStatus::Lost)
-            {
-                return Err(format!("job `{job_name}` is held after worker loss; isolate the old writer before manually triggering recovery"));
-            }
+                .map_err(|e| e.to_string())?
+                == Some(JobStatus::Lost)
+        {
+            return Err(format!("job `{job_name}` is held after worker loss; isolate the old writer before manually triggering recovery"));
         }
         for dep in &job.depends_on {
             let dep_ok = self
                 .store
-                .run_history(dep, 1)
+                .dispatch_status(dep)
                 .await
-                .map(|runs| runs.first().map(|r| r.status.is_success()).unwrap_or(false))
-                .unwrap_or(false);
+                .map_err(|e| e.to_string())?
+                .is_some_and(JobStatus::is_success);
             if !dep_ok {
                 let run_id = synora_core::RunId::new().to_string();
                 let _ = self
@@ -652,6 +650,9 @@ impl Engine {
         }
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let retention_days = self.cfg.daemon.run_retention_days;
+        let mut next_prune = tokio::time::Instant::now();
+        tracing::info!(retention_days, "run history retention (0 disables expiry)");
         let mut boot_pass_done = false;
         loop {
             tick.tick().await;
@@ -663,6 +664,30 @@ impl Engine {
                 crate::scheduler::boot_pass(&self, boot).await;
             }
             self.tick().await;
+            if retention_days > 0 && tokio::time::Instant::now() >= next_prune {
+                // Dispatch first and remove at most one batch per tick so a
+                // backlog cannot monopolize the DB connection at startup.
+                const BATCH: u32 = 64;
+                let cutoff = unix_now().saturating_sub(i64::from(retention_days) * 86_400);
+                let delay_secs = match self.store.prune_run_history(cutoff, BATCH).await {
+                    Ok(removed) => {
+                        if removed > 0 {
+                            tracing::info!(removed, cutoff, "expired run history");
+                        }
+                        if removed == BATCH as usize {
+                            0
+                        } else {
+                            3600
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("run history cleanup failed: {e}");
+                        300
+                    }
+                };
+                next_prune =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(delay_secs);
+            }
         }
         Ok(())
     }
@@ -803,6 +828,10 @@ impl Engine {
         // and webhook credentials must stay out of rejection messages.
         for (changed, field) in [
             (old.daemon.db != new_cfg.daemon.db, "daemon.db"),
+            (
+                old.daemon.run_retention_days != new_cfg.daemon.run_retention_days,
+                "daemon.run_retention_days",
+            ),
             (
                 old.daemon.max_concurrency != new_cfg.daemon.max_concurrency,
                 "daemon.max_concurrency",

@@ -202,12 +202,16 @@ fn render_job_detail(f: &mut Frame, app: &mut App, snap: &Snapshot, area: Rect) 
         empty(f, area, "Detail", "Job unavailable. Esc returns to jobs.");
         return;
     };
-    let runs = snap.history_for(Some(&job.name));
+    let runs = snap.history_for(app);
     let selected = app
         .history_state
         .selected()
         .and_then(|i| runs.get(i))
-        .or(job.last_run.as_ref());
+        .or_else(|| {
+            job.last_run
+                .as_ref()
+                .filter(|_| app.history_pages.is_empty())
+        });
     let message = selected.and_then(|r| r.message.as_deref()).unwrap_or("");
     let height = area.height;
     let info = if height >= 15 {
@@ -266,17 +270,27 @@ fn render_job_detail(f: &mut Frame, app: &mut App, snap: &Snapshot, area: Rect) 
         );
     }
     app.page = usize::from(history.height.saturating_sub(3)).max(1);
-    let label = "Run history  ·  UTC";
+    let label = match (!app.history_pages.is_empty(), snap.has_older_runs(app)) {
+        (true, true) => "Run history  ·  UTC  ·  ← Newer  Older →",
+        (true, false) => "Run history  ·  UTC  ·  ← Newer",
+        (false, true) => "Run history  ·  UTC  ·  Older →",
+        _ => "Run history  ·  UTC",
+    };
     if runs.is_empty() {
-        let error = snap.panel_failure(&Panel::Detail(job.name.clone()));
+        let error = snap.panel_failure(&Panel::Detail(
+            job.name.clone(),
+            app.history_pages.last().cloned(),
+        ));
         empty(
             f,
             history,
             label,
-            error.unwrap_or(if snap.history_job.as_ref() == Some(&job.name) {
+            error.unwrap_or(if !snap.history_matches(app) {
+                "Loading runs…"
+            } else if app.history_pages.is_empty() {
                 "No recorded runs."
             } else {
-                "Loading runs…"
+                "No earlier runs. Home returns to the latest."
             }),
         );
         return;
@@ -642,6 +656,7 @@ fn help(app: &App) -> String {
         "",
         "Details and logs",
         "↑ ↓   Select run in history     Enter   Read the full run message",
+        "← →   Newer / older runs       Home   Latest     /   Jump to UTC date",
         "[ ]   Previous / next job       l   Latest job log",
         "In logs, ↑ ↓ switch jobs. j k scroll a line. Space pauses or resumes.",
         "← →   Pan long lines     w   Wrap lines     /   Filter log lines",
@@ -748,6 +763,7 @@ fn render_input(f: &mut Frame, app: &mut App, snap: &Snapshot) {
             );
         }
         Input::Search => ("Find jobs", "Name"),
+        Input::HistoryDate => ("Runs through date (UTC)", "YYYY-MM-DD"),
         Input::FindLog => ("Filter log", "Text"),
         Input::FindSetting => {
             let fields = app.mode == Mode::SpecEdit;
@@ -1000,9 +1016,10 @@ fn hint(app: &App, width: u16) -> &'static str {
         Mode::Jobs if width<94=> " / Find  f Issues  a Active  p Queue  o Sort  Enter Detail  l Logs  r Run",
         Mode::Jobs if app.cfg_path.is_some()=> " / Find  f Issues  a Active  p Queue  o Sort  Enter Detail  l Logs  r Run  s Stop  n New  e Edit",
         Mode::Jobs=> " / Find  f Issues  a Active  p Queue  o Sort  Enter Detail  l Logs  r Run  s Stop",
-        Mode::JobDetail if width<73=>" ↑↓ Run  Enter Expand  l Logs  [ ] Job  Esc Back",
-        Mode::JobDetail if app.cfg_path.is_some()=> " ↑↓ Run  Enter Expand  l Logs  [ ] Job  r Run  s Stop  w Pin  e Edit  Esc Back",
-        Mode::JobDetail=> " ↑↓ Run  Enter Expand  l Latest log  [ ] Job  r Run  s Stop  Esc Back",
+        Mode::JobDetail if width<73=>" ←→ Pages  / Date  Enter View  l Log  ? Help",
+        Mode::JobDetail if width<100=>" ↑↓ Run  ←→ Pages  / Date  Home Latest  Enter View  l Log  [ ] Job  ? Help",
+        Mode::JobDetail if app.cfg_path.is_some()=> " ←→ Pages  / Date  Home Latest  Enter View  l Latest log  [ ] Job  r Run  s Stop  w Pin  e Edit  Esc Back",
+        Mode::JobDetail=> " ←→ Pages  / Date  Home Latest  Enter View  l Latest log  [ ] Job  r Run  s Stop  Esc Back",
         Mode::SpecEdit=> " / Find field  Enter Edit  Ctrl+T Reveal  Ctrl+S Save & reload  Esc Back",
         Mode::Workers=>" ↑↓ Worker  Enter Show jobs  d Remove  Esc Back",
         Mode::Proxies if app.cfg_path.is_some()=>" ↑↓ Proxy  a Add  w Register WARP  e Config  Esc Back",

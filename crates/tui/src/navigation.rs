@@ -100,16 +100,49 @@ fn reconcile<'a>(
 }
 
 impl Snapshot {
-    pub(super) fn history_for(&self, selected: Option<&str>) -> &[api::RunDTO] {
-        if self.history_job.as_deref() == selected {
-            &self.history
+    pub(super) fn history_matches(&self, app: &App) -> bool {
+        self.history_job == app.selected_name
+            && self.history_before.as_ref() == app.history_pages.last()
+    }
+
+    pub(super) fn history_for(&self, app: &App) -> &[api::RunDTO] {
+        if self.history_matches(app) {
+            &self.history[..self.history.len().min(api::HISTORY_PAGE_SIZE as usize)]
         } else {
             &[]
         }
     }
+
+    pub(super) fn has_older_runs(&self, app: &App) -> bool {
+        self.history_matches(app) && self.history.len() > api::HISTORY_PAGE_SIZE as usize
+    }
 }
 
 impl App {
+    fn reset_history_selection(&mut self) {
+        self.history_state = TableState::default();
+        self.history_id = None;
+    }
+
+    pub(super) fn history_date(&mut self, date: &str) -> Result<(), &'static str> {
+        let boundary = if date.is_empty() {
+            None
+        } else {
+            let date = time::Date::parse(
+                date,
+                time::macros::format_description!("[year]-[month]-[day]"),
+            )
+            .ok()
+            .and_then(time::Date::next_day)
+            .ok_or("Enter a valid UTC date (YYYY-MM-DD).")?;
+            Some((date.midnight().assume_utc().unix_timestamp(), String::new()))
+        };
+        self.history_pages.clear();
+        self.history_pages.extend(boundary);
+        self.reset_history_selection();
+        Ok(())
+    }
+
     pub(super) fn selected_job<'a>(&self, snap: &'a Snapshot) -> Option<&'a api::JobDTO> {
         snap.jobs
             .get(self.selected)
@@ -167,6 +200,8 @@ impl App {
             self.jobs_state.select(None);
         }
         if self.log_source != self.selected_name {
+            self.history_pages.clear();
+            self.reset_history_selection();
             self.reset_log();
             self.log_source.clone_from(&self.selected_name);
         }
@@ -187,7 +222,7 @@ impl App {
                 .iter()
                 .map(|p| p["name"].as_str().unwrap_or("-")),
         );
-        let history = snap.history_for(self.selected_name.as_deref());
+        let history = snap.history_for(self);
         if self.history_state.selected() == Some(0) {
             self.history_id = None;
         }
@@ -222,6 +257,31 @@ impl App {
     }
 
     pub(super) fn navigate(&mut self, snap: &Snapshot, key: KeyCode) -> bool {
+        if self.mode == Mode::JobDetail {
+            match key {
+                KeyCode::Right => {
+                    if snap.has_older_runs(self) {
+                        if let Some(last) = snap.history_for(self).last() {
+                            self.history_pages.push((last.created_at, last.id.clone()));
+                            self.reset_history_selection();
+                        }
+                    }
+                    return true;
+                }
+                KeyCode::Left => {
+                    if self.history_pages.pop().is_some() {
+                        self.reset_history_selection();
+                    }
+                    return true;
+                }
+                KeyCode::Home if !self.history_pages.is_empty() => {
+                    self.history_pages.clear();
+                    self.reset_history_selection();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if position(key, 0, 0, 1).is_none() {
             return false;
         }
@@ -263,7 +323,7 @@ impl App {
                     .map(str::to_owned);
             }
             Mode::JobDetail => {
-                let list = snap.history_for(self.selected_name.as_deref());
+                let list = snap.history_for(self);
                 let idx = position(
                     key,
                     self.history_state.selected().unwrap_or(0),

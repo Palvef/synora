@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use synora_core::job::JobSpec;
 
 pub const API_V1: &str = "/api/v1";
+pub const HISTORY_PAGE_SIZE: u32 = 20;
 
 // ---------------------------------------------------------------------------
 // DTOs
@@ -495,11 +496,27 @@ impl Client {
     }
 
     pub async fn job_history(&self, job: &str) -> Result<Vec<RunDTO>, ApiError> {
-        self.json(
-            reqwest::Method::GET,
-            &format!("{API_V1}/jobs/{job}/history"),
-            None::<&()>,
-        )
-        .await
+        self.job_history_page(job, HISTORY_PAGE_SIZE, None).await
+    }
+
+    pub async fn job_history_page(
+        &self,
+        job: &str,
+        limit: u32,
+        before: Option<(i64, &str)>,
+    ) -> Result<Vec<RunDTO>, ApiError> {
+        let mut path = format!("{API_V1}/jobs/{job}/history?limit={limit}");
+        if let Some((ts, id)) = before {
+            // IDs are generated UUIDs. Never interpolate URL delimiters
+            // from a manager response into the next request.
+            if !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+            {
+                return Err(ApiError::Rejected("invalid history cursor".into()));
+            }
+            path.push_str(&format!("&before={ts}&before_id={id}"));
+        }
+        self.json(reqwest::Method::GET, &path, None::<&()>).await
     }
 }

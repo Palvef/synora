@@ -998,6 +998,99 @@ depends_on = ["http"]
 }
 
 #[tokio::test]
+async fn daemon_prunes_only_completed_runs_older_than_180_days() {
+    let dir = temp_dir("run-history");
+    let config = config_text(&dir);
+    write(&dir, "synora.toml", &config);
+    write(&dir, "jobs/history.toml", "[[jobs]]\nname = \"history\"\nenabled = false\nschedule = \"interval\"\nevery = \"1h\"\nprovider = \"script\"\ncommand = \"true\"\nstorage = \"/tmp/history\"\n");
+    let engine = engine_for(&dir).await;
+    engine.set_config_source(dir.join("synora.toml"), CliOverrides::default());
+    engine.sync_config().await.unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    for (id, age) in [("expired", 181), ("recent", 179)] {
+        engine
+            .store
+            .db()
+            .execute(
+                "INSERT INTO job_runs(id,job_id,status,created_at,finished_at)
+             VALUES (?,'history','SUCCESS',1,?)",
+                &[id.into(), (now - age * 86400_i64).into()],
+            )
+            .await
+            .unwrap();
+    }
+    let task = tokio::spawn(engine.clone().run());
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while engine.store.get_run("expired").await.unwrap().is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("retention must run at startup even on an idle manager");
+    engine.shutdown();
+    task.await.unwrap().unwrap();
+    assert!(engine.store.get_run("recent").await.unwrap().is_some());
+    write(
+        &dir,
+        "synora.toml",
+        &config.replace("[daemon]", "[daemon]\nrun_retention_days=45"),
+    );
+    assert!(engine
+        .reload()
+        .await
+        .unwrap_err()
+        .contains("run_retention_days"));
+}
+
+#[tokio::test]
+async fn expired_history_preserves_worker_loss_holds_and_dependency_results() {
+    use synora_core::JobStatus;
+    let dir = temp_dir("history-dispatch");
+    write(&dir, "synora.toml", &config_text(&dir));
+    for (name, extra) in [
+        ("held", r#"on_worker_lost = "fail""#),
+        ("dependency", ""),
+        ("dependent", r#"depends_on = ["dependency"]"#),
+    ] {
+        write(&dir, &format!("jobs/{name}.toml"), &format!(
+            "[[jobs]]\nname = \"{name}\"\nschedule = \"manual\"\nprovider = \"script\"\ncommand = \"true\"\nstorage = \"/tmp/{name}\"\n{extra}\n"
+        ));
+    }
+    let engine = engine_for(&dir).await;
+    engine.sync_config().await.unwrap();
+    for (name, status) in [
+        ("held", JobStatus::Lost),
+        ("dependency", JobStatus::SuccessWithWarnings),
+    ] {
+        engine
+            .store
+            .create_run(name, name, None, JobStatus::Syncing, 0)
+            .await
+            .unwrap();
+        engine
+            .store
+            .finish_run(name, status, None, None, None, None, None, 1)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        engine.store.prune_run_history(i64::MAX, 64).await.unwrap(),
+        2
+    );
+    assert!(engine
+        .dispatch("held", false)
+        .await
+        .unwrap_err()
+        .contains("held after worker loss"));
+    let run = engine.dispatch("dependent", false).await.unwrap();
+    assert_eq!(
+        engine.store.get_run(&run).await.unwrap().unwrap().status,
+        JobStatus::Queued
+    );
+    assert!(engine.dispatch("held", true).await.is_ok());
+}
+
+#[tokio::test]
 async fn reload_is_incremental_and_never_dispatches_catchup_runs() {
     let dir = temp_dir("incremental-reload");
     write(&dir, "synora.toml", &config_text(&dir));

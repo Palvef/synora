@@ -44,6 +44,22 @@ fn job(name: &str, schedule: &str, extra: &str) -> String {
 }
 
 #[test]
+fn run_retention_defaults_and_overrides() {
+    let dir = temp_dir("history");
+    for (text, expected) in [
+        ("", 180),
+        ("[daemon]", 180),
+        ("[daemon]\nrun_retention_days = 0", 0),
+        ("[daemon]\nrun_retention_days = 45", 45),
+    ] {
+        write(&dir, "synora.toml", text);
+        assert_eq!(load(&dir).unwrap().daemon.run_retention_days, expected);
+    }
+    write(&dir, "synora.toml", "[daemon]\nrun_retention_days = -1");
+    assert!(load(&dir).is_err());
+}
+
+#[test]
 fn valid_config_all_schedule_kinds() {
     let dir = temp_dir("valid");
     write(&dir, "synora.toml", MAIN);

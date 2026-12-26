@@ -134,6 +134,8 @@ pub struct NotificationConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonConfig {
     pub max_concurrency: u32,
+    /// Database history of completed runs. Zero disables expiry.
+    pub run_retention_days: u32,
     pub db: DbConfig,
     pub log_dir: PathBuf,
     pub default_proxy: Option<String>,
@@ -895,6 +897,7 @@ fn resolve(root: &RootDoc, jobs: Vec<JobEntry>) -> Result<ResolvedConfig, Config
     let db = resolve_db(&root.daemon.db)?;
     let daemon = DaemonConfig {
         max_concurrency: root.daemon.max_concurrency.max(1),
+        run_retention_days: root.daemon.run_retention_days.unwrap_or(180),
         db,
         log_dir: PathBuf::from(&root.daemon.log_dir),
         default_proxy: root.daemon.default_proxy.clone(),
