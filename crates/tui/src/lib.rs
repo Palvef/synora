@@ -1,4 +1,4 @@
-//! `synora-tui` — terminal console: jobs table with status /
+//! `synora tui` — terminal console: jobs table with status /
 //! size / next run, per-job detail (run history), worker panel, proxy panel
 //! with in-TUI proxy registration (CF One / WARP auto-detect, manual http/
 //! socks5h add), and a log viewer that follows the selected job.
@@ -6,10 +6,7 @@
 //! config file and hot-reloads the manager.
 
 use api::Client;
-use clap::Parser;
-#[cfg(test)]
-use config::CliOverrides;
-use config::ConfigLoader;
+use config::{CliOverrides, ConfigLoader};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -17,23 +14,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Row, Table, TableState};
 use ratatui::Frame;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-#[derive(Parser)]
-#[command(name = "synora-tui", version, about = "Synora terminal console")]
-struct Cli {
-    /// Main config file (also the file proxy registration writes to)
-    #[arg(short, long)]
-    config: Option<PathBuf>,
-    /// Manager URL override (default: config api.listen)
-    #[arg(long)]
-    manager: Option<String>,
-    /// API token override (default: first configured token)
-    #[arg(long)]
-    token: Option<String>,
-}
 
 type UiCompletion = Box<dyn FnOnce(&mut App) + Send>;
 
@@ -605,7 +587,7 @@ fn render_logs(f: &mut Frame, app: &App, snap: &Snapshot, area: Rect) {
     let start = end.saturating_sub(height);
     let items: Vec<ListItem> = lines[start..end]
         .iter()
-        .map(|l| ListItem::new(Line::from(Span::raw(l.clone()))))
+        .map(|l| ListItem::new(Line::from(Span::raw(l.as_str()))))
         .collect();
     let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
     f.render_widget(list, area);
@@ -1655,7 +1637,6 @@ async fn register_cf_warp(client: &Client, cfg_path: &Option<PathBuf>) -> Result
     ))
 }
 
-/// Entry point used by `synora tui` and the standalone `synora-tui` binary.
 fn char_byte(line: &str, column: usize) -> usize {
     line.char_indices()
         .nth(column)
@@ -1670,11 +1651,59 @@ impl Drop for TerminalRestore {
     }
 }
 
-fn preserve_editor(incoming: &mut Snapshot, current: &Snapshot, editing: Option<&str>) {
-    if editing.is_some() && current.spec_job.as_deref() == editing {
-        incoming.spec_job = current.spec_job.clone();
-        incoming.spec_json = current.spec_json.clone();
-        incoming.spec_fields = current.spec_fields.clone();
+#[derive(Clone, PartialEq, Eq)]
+enum Panel {
+    Logs(String),
+    Detail(String),
+}
+
+impl Snapshot {
+    fn needs_spec(&self, job: &str) -> bool {
+        self.spec_job.as_deref() != Some(job) || self.spec_json.is_none()
+    }
+
+    fn load_spec(&mut self, job: &str, json: serde_json::Value) {
+        // A late response must not replace edits to an already loaded job.
+        if self.needs_spec(job) {
+            self.spec_fields = flatten_spec(&json);
+            self.spec_json = Some(json);
+            self.spec_job = Some(job.to_owned());
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn close_spec(&mut self) {
+        self.spec_fields.clear();
+        self.spec_job = None;
+        self.spec_json = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+async fn refresh_panel(client: &Client, snap: &Mutex<Snapshot>, panel: &Panel) {
+    match panel {
+        Panel::Logs(job) => {
+            if let Some(log) = bounded(client.job_logs(job, 200)).await {
+                let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
+                if current.log_job.as_ref() != Some(job)
+                    || !current.log_lines.iter().map(String::as_str).eq(log.lines())
+                {
+                    current.log_job = Some(job.clone());
+                    current.log_lines = log.lines().map(String::from).collect();
+                    current.revision = current.revision.wrapping_add(1);
+                }
+            }
+        }
+        Panel::Detail(job) => {
+            if let Some(history) = bounded(client.job_history(job)).await {
+                let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
+                if current.history_job.as_ref() != Some(job) || current.history != history {
+                    current.history_job = Some(job.clone());
+                    current.history = history;
+                    current.revision = current.revision.wrapping_add(1);
+                }
+            }
+        }
     }
 }
 
@@ -1683,14 +1712,24 @@ pub fn run(
     manager: Option<String>,
     token: Option<String>,
 ) -> Result<(), String> {
-    // The config path used for writes is the one that resolved (defaults to
-    // /etc/synora/synora.toml when no -c is given).
     let local_config = manager.is_none();
-    let (resolved_path, url, token) = resolve_creds(config, manager, token)?;
-    let cfg_path = Some(resolved_path);
-    let client = Client::new(&url, &token).map_err(|e| e.to_string())?;
+    let connection = resolve_creds(config, manager, token)?;
+    let cfg_path = connection.editable_config;
+    let client = match connection.ca_cert {
+        Some(path) => {
+            let pem = std::fs::read(&path).map_err(|e| format!("cannot read ca_cert: {e}"))?;
+            Client::new_with_ca(&connection.url, &connection.token, &pem)
+        }
+        None => Client::new(&connection.url, &connection.token),
+    }
+    .map_err(|e| e.to_string())?;
 
-    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    // Only a few network refreshes run concurrently, even on large servers.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
     let snap = Arc::new(Mutex::new(Snapshot::default()));
     let (action_tx, action_rx) = std::sync::mpsc::channel::<UiCompletion>();
 
@@ -1742,100 +1781,37 @@ pub fn run(
                     tokio::time::timeout(Duration::from_secs(3), client.list_proxies()).await
                 {
                     let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
-                    current.proxies = proxies
-                        .get("proxies")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    current.revision = current.revision.wrapping_add(1);
+                    if let Some(proxies) = proxies["proxies"].as_array() {
+                        if current.proxies != *proxies {
+                            current.proxies.clone_from(proxies);
+                            current.revision = current.revision.wrapping_add(1);
+                        }
+                    }
                 }
             }
         });
     }
-    // Background refresh every 2s: world data + the selected job's
-    // logs/history/spec. The render loop never blocks on the network
-    // (a slow manager must not freeze the UI).
-    let selected_shared = Arc::new(Mutex::new(None::<String>));
-    let detail_shared = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let logs_shared = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let edit_job_shared = std::sync::Arc::new(Mutex::new(None::<String>));
+
+    // A single selection change cancels the old request and starts the new
+    // one immediately. Hidden panels do no work and never copy the job list.
+    let (panel_tx, mut panel_rx) = tokio::sync::watch::channel(None::<Panel>);
     {
         let snap = snap.clone();
         let client = client.clone();
-        let selected_shared = selected_shared.clone();
-        let detail_shared = detail_shared.clone();
-        let logs_shared = logs_shared.clone();
-        let edit_job_shared = edit_job_shared.clone();
         rt.spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(2));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tick.tick().await;
-                // Fetch into a local snapshot; the mutex is only held for
-                // the brief clone and the final swap. Holding it across
-                // the awaits below froze the render loop (which blocks on
-                // the same mutex) for every HTTP round-trip.
-                let mut s = snap.lock().unwrap_or_else(|e| e.into_inner()).clone();
-
-                let frozen = edit_job_shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let name = frozen.or(selected_shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone());
-                if let Some(ref name) = name {
-                    // Only pull logs while the Logs panel is open.
-                    if logs_shared.load(Ordering::Relaxed) {
-                        if s.log_job.as_deref() != Some(name.as_str()) {
-                            s.log_lines.clear();
-                        }
-                        s.log_job = Some(name.clone());
-                        if let Some(log) = bounded(client.job_logs(name, 200)).await {
-                            s.log_lines = log.lines().map(String::from).collect();
-                        }
+                let selected = panel_rx.borrow_and_update().clone();
+                tokio::select! {
+                    biased;
+                    changed = panel_rx.changed() => {
+                        if changed.is_err() { break; }
                     }
-                    if detail_shared.load(Ordering::Relaxed) {
-                        if s.history_job.as_deref() != Some(name.as_str()) {
-                            s.history.clear();
-                        }
-                        s.history_job = Some(name.clone());
-                        if let Some(h) = bounded(client.job_history(name)).await {
-                            s.history = h;
-                        }
-                        // Spec: fetch when the selection changed or there is
-                        // none yet. Never re-fetch every tick — that would
-                        // clobber edits made in the spec editor with the
-                        // stale clone from before the fetch.
-                        if s.spec_job.as_deref() != Some(name.as_str()) || s.spec_json.is_none() {
-                            if let Some(spec) = bounded(client.job_spec(name)).await {
-                                let json = spec_to_editor(
-                                    &serde_json::to_value(&spec).unwrap_or(serde_json::Value::Null),
-                                );
-                                s.spec_fields = flatten_spec(&json);
-                                s.spec_json = Some(json);
-                                s.spec_job = Some(name.clone());
-                            }
-                        }
-                    }
-                }
-                let editing = edit_job_shared.lock().unwrap_or_else(|e| e.into_inner());
-                let mut current = snap.lock().unwrap_or_else(|e| e.into_inner());
-                preserve_editor(&mut s, &current, editing.as_deref());
-                let selected = selected_shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if selected == name {
-                    current.revision = current.revision.wrapping_add(1);
-                    current.log_lines = s.log_lines;
-                    current.log_job = s.log_job;
-                    current.history = s.history;
-                    current.history_job = s.history_job;
-                    current.spec_json = s.spec_json;
-                    current.spec_fields = s.spec_fields;
-                    current.spec_job = s.spec_job;
+                    Some(()) = async {
+                        let panel = selected.as_ref()?;
+                        refresh_panel(&client, &snap, panel).await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        Some(())
+                    } => {}
                 }
             }
         });
@@ -1872,61 +1848,48 @@ pub fn run(
     })?;
     let _restore = TerminalRestore;
     let mut redraw = true;
-    let mut rendered_revision = u64::MAX;
-    let result = loop {
+    let mut snap_view = Snapshot::default();
+    loop {
         for complete in action_rx.try_iter() {
             complete(&mut app);
             redraw = true;
         }
-        // Sync the shared selection state to the background fetcher.
-        if let Ok(mut g) = edit_job_shared.try_lock() {
-            *g = app.edit_job.clone();
-        }
-        let snap_view = match snap.try_lock() {
-            Ok(g) => g.clone(),
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-        };
-        if let Some(name) = app.edit_job.as_deref() {
-            if let Some((idx, _)) = snap_view
-                .jobs
-                .iter()
-                .enumerate()
-                .find(|(_, j)| j.name == name)
-            {
-                app.selected = idx;
-                app.jobs_state.select(Some(idx));
+        if let Ok(current) = snap.try_lock() {
+            if current.revision != snap_view.revision {
+                snap_view.clone_from(&current);
+                redraw = true;
             }
         }
-        app.reconcile_selection(&snap_view);
-        *selected_shared.lock().unwrap_or_else(|e| e.into_inner()) = app.selected_name.clone();
-        detail_shared.store(
-            app.mode == Mode::JobDetail || app.mode == Mode::SpecEdit,
-            Ordering::Relaxed,
-        );
-        logs_shared.store(app.mode == Mode::Logs, Ordering::Relaxed);
-        if std::env::var("SYNORA_TUI_DEBUG").is_ok() {
-            eprintln!(
-                "DEBUG jobs={} workers={} err={:?}",
-                snap_view.jobs.len(),
-                snap_view.workers.len(),
-                snap_view.error
-            );
-        }
-        if redraw || rendered_revision != snap_view.revision {
+        if redraw {
+            if let Some(name) = &app.edit_job {
+                app.selected_name = Some(name.clone());
+            }
+            app.reconcile_selection(&snap_view);
+            let panel = match app.mode {
+                Mode::Logs => app.selected_name.clone().map(Panel::Logs),
+                Mode::JobDetail => app.selected_name.clone().map(Panel::Detail),
+                _ => None,
+            };
+            panel_tx.send_if_modified(|previous| {
+                if *previous == panel {
+                    return false;
+                }
+                *previous = panel;
+                true
+            });
             terminal
                 .draw(|f| render(f, &mut app, &snap_view))
                 .map_err(|e| e.to_string())?;
-            rendered_revision = snap_view.revision;
             redraw = false;
         }
         if !event::poll(Duration::from_millis(50)).map_err(|e| e.to_string())? {
             continue;
         }
         let ev = event::read().map_err(|e| e.to_string())?;
-        let Event::Key(key) = ev else { continue };
+        let Event::Key(key) = ev else {
+            redraw |= matches!(ev, Event::Resize(_, _));
+            continue;
+        };
         if key.kind != KeyEventKind::Press {
             continue;
         }
@@ -2284,6 +2247,7 @@ pub fn run(
             }
             match key.code {
                 KeyCode::Esc => {
+                    snap.lock().unwrap_or_else(|e| e.into_inner()).close_spec();
                     app.mode = Mode::JobDetail;
                     app.edit_job = None;
                 }
@@ -2361,6 +2325,8 @@ pub fn run(
                                 });
                             },
                         );
+                        snap.lock().unwrap_or_else(|e| e.into_inner()).close_spec();
+                        app.edit_job = None;
                         app.mode = Mode::JobDetail;
                     }
                 }
@@ -2507,6 +2473,9 @@ pub fn run(
             KeyCode::F(2) => app.mode = Mode::Workers,
             KeyCode::F(3) => app.mode = Mode::Proxies,
             KeyCode::F(5) => app.mode = Mode::Logs,
+            KeyCode::F(6) | KeyCode::Char('e') if app.cfg_path.is_none() => {
+                app.notice = Some("Configuration editing requires a local manager config".into());
+            }
             KeyCode::F(6) => {
                 load_config_files(&mut app);
                 app.mode = Mode::Config;
@@ -2516,10 +2485,43 @@ pub fn run(
                 app.mode = Mode::Config;
             }
             KeyCode::Char('e') if app.mode == Mode::JobDetail => {
-                // Structured editor: freeze the job so arrows only move fields.
-                app.edit_job = app.selected_job(&snap_view).map(|j| j.name.clone());
-                app.spec_field = 0;
-                app.mode = Mode::SpecEdit;
+                // The spec may contain credentials. Fetch it only on an
+                // explicit edit and never render it over a different job.
+                if let Some(name) = app.selected_name.clone() {
+                    let selected = name.clone();
+                    let client = client.clone();
+                    let snap = snap.clone();
+                    start_action(
+                        &rt,
+                        &mut app,
+                        &action_tx,
+                        async move { client.job_spec(&name).await },
+                        move |app, result| {
+                            app.notice = None;
+                            if app.mode != Mode::JobDetail
+                                || app.selected_name.as_ref() != Some(&selected)
+                            {
+                                return;
+                            }
+                            match result {
+                                Ok(spec) => {
+                                    if let Ok(json) = serde_json::to_value(spec) {
+                                        let mut current =
+                                            snap.lock().unwrap_or_else(|e| e.into_inner());
+                                        current.load_spec(&selected, spec_to_editor(&json));
+                                        app.edit_job = Some(selected);
+                                        app.spec_field = 0;
+                                        app.mode = Mode::SpecEdit;
+                                    }
+                                }
+                                Err(error) => {
+                                    app.notice =
+                                        Some(format!("Cannot load job configuration: {error}"))
+                                }
+                            }
+                        },
+                    );
+                }
             }
             KeyCode::Up => {
                 if app.mode == Mode::Workers {
@@ -2678,38 +2680,70 @@ pub fn run(
             }
             _ => {}
         }
-    };
-    ratatui::restore();
-    result
+    }
 }
 
-/// Resolve manager URL + token from flags or config's api section
-/// (local SQLite path is not used — the TUI reads through the API).
-/// Also returns the config path that resolved, for config writes.
+struct ConsoleConnection {
+    url: String,
+    token: String,
+    ca_cert: Option<PathBuf>,
+    editable_config: Option<PathBuf>,
+}
+
 fn resolve_creds(
     config: Option<PathBuf>,
     manager: Option<String>,
     token: Option<String>,
-) -> Result<(PathBuf, String, String), String> {
-    // The TUI reads through the manager API; config supplies defaults.
+) -> Result<ConsoleConnection, String> {
     let path = find_config(config)?;
-    let cfg = ConfigLoader::load_api(&path).ok();
-    let url = match manager {
-        Some(u) => u,
-        None => format!(
-            "http://{}",
-            cfg.as_ref()
-                .map(|c| c.listen.to_string())
-                .unwrap_or_else(|| "127.0.0.1:8100".to_string())
-        ),
-    };
-    let token = match token {
-        Some(t) => t,
-        None => cfg
-            .and_then(|c| c.tokens.first().map(|t| t.token.clone()))
-            .ok_or("no api token configured (set [api.tokens] or pass --token)")?,
-    };
-    Ok((path, url, token))
+    if path.file_name().is_some_and(|f| f == "worker.toml") {
+        // Reuse config expansion and include handling. A worker connection
+        // grants no access to a local manager configuration editor.
+        let cfg = ConfigLoader::load(&path, &CliOverrides::default()).map_err(|e| e.to_string())?;
+        let worker = cfg
+            .extras
+            .get("worker")
+            .and_then(|v| v.as_table())
+            .ok_or("worker.toml needs a [worker] section")?;
+        let field = |k: &str| {
+            worker
+                .get(k)
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+        };
+        let assigned = field("manager").ok_or("missing worker.manager")?;
+        let url = manager.unwrap_or_else(|| assigned.to_owned());
+        let same_manager = url.trim_end_matches('/') == assigned.trim_end_matches('/');
+        if !same_manager && token.is_none() {
+            return Err("pass --token when overriding the worker manager".into());
+        }
+        return Ok(ConsoleConnection {
+            url,
+            token: token
+                .or_else(|| field("token").map(str::to_owned))
+                .ok_or("missing worker.token")?,
+            ca_cert: field("ca_cert").filter(|_| same_manager).map(PathBuf::from),
+            editable_config: None,
+        });
+    }
+    let cfg = ConfigLoader::load_api(&path).map_err(|e| e.to_string())?;
+    let url = manager.unwrap_or_else(|| {
+        let scheme = if cfg.tls.cert.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        format!("{scheme}://{}", cfg.listen)
+    });
+    let token = token
+        .or_else(|| cfg.tokens.first().map(|t| t.token.clone()))
+        .ok_or("no api token configured (set [api.tokens] or pass --token)")?;
+    Ok(ConsoleConnection {
+        url,
+        token,
+        ca_cert: None,
+        editable_config: Some(path),
+    })
 }
 
 fn find_config(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -2723,6 +2757,7 @@ fn find_config(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
         "synora.toml",
         "config/synora.toml",
         "/etc/synora/synora.toml",
+        "/etc/synora/worker.toml",
     ] {
         let p = PathBuf::from(candidate);
         if p.exists() {
@@ -2735,6 +2770,33 @@ fn find_config(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_only_console_uses_the_assigned_manager_and_token() {
+        let dir = std::env::temp_dir().join(synora_core::RunId::new().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("worker.toml");
+        std::fs::write(
+            &path,
+            r#"[worker]
+name = "test"
+manager = "http://192.0.2.3:9290"
+token = "sample-worker-token-for-loopback-test"
+"#,
+        )
+        .unwrap();
+        let ConsoleConnection {
+            url,
+            token,
+            editable_config,
+            ..
+        } = resolve_creds(Some(path.clone()), None, None).unwrap();
+        assert!(editable_config.is_none());
+        assert_eq!(url, "http://192.0.2.3:9290");
+        assert_eq!(token, "sample-worker-token-for-loopback-test");
+        assert!(resolve_creds(Some(path), Some("http://other".into()), None).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn async_file_save_never_clears_newer_unsaved_edits() {
@@ -2819,7 +2881,7 @@ mod tests {
 
     #[test]
     fn proxy_section_add_and_replace() {
-        let dir = std::env::temp_dir().join(format!("synora-tui-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("synora-console-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("synora.toml");
         std::fs::write(&path, "[daemon]\nlog_dir = \"/tmp\"\n").unwrap();
@@ -2897,7 +2959,7 @@ timeout = "8s"
 
     #[test]
     fn proxy_section_upsert_is_idempotent() {
-        let dir = std::env::temp_dir().join(format!("synora-tui-idem-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("synora-console-idem-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("synora.toml");
         let seed = "[proxy.a]\ntype = \"socks5h\"\nurl = \"u1\"\n\n[proxy.b]\ntype = \"http\"\nurl = \"u2\"\n";
@@ -3030,18 +3092,20 @@ mod interaction_tests {
     }
     #[test]
     fn background_refresh_preserves_unsaved_spec() {
-        let mut incoming = Snapshot {
-            spec_job: Some("job".into()),
-            spec_json: Some(serde_json::json!({"upstream":"old"})),
-            ..Default::default()
-        };
-        let current = Snapshot {
+        let mut current = Snapshot {
             spec_job: Some("job".into()),
             spec_json: Some(serde_json::json!({"upstream":"edited"})),
             ..Default::default()
         };
-        preserve_editor(&mut incoming, &current, Some("job"));
-        assert_eq!(incoming.spec_json, current.spec_json);
+        current.load_spec("job", serde_json::json!({"upstream":"old"}));
+        assert_eq!(current.spec_json.as_ref().unwrap()["upstream"], "edited");
+        assert_eq!(current.revision, 0);
+        current.load_spec("different", serde_json::json!({"upstream":"new"}));
+        assert_eq!(current.spec_json.as_ref().unwrap()["upstream"], "new");
+        assert_eq!(current.revision, 1);
+        current.close_spec();
+        assert!(current.spec_json.is_none() && current.spec_fields.is_empty());
+        assert!(current.needs_spec("different"));
         assert_eq!(char_byte("镜像站", 1), 3);
         assert_eq!(char_byte("镜像站", 99), 9);
     }

@@ -7,10 +7,6 @@ edition.workspace = true
 name = "tui"
 path = "src/lib.rs"
 
-[[bin]]
-name = "synora-tui"
-path = "src/main.rs"
-
 [dependencies]
 toml.workspace = true
 toml_edit.workspace = true
@@ -22,7 +18,5 @@ serde_json.workspace = true
 config.workspace = true
 tokio.workspace = true
 time.workspace = true
-anyhow.workspace = true
-clap.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true

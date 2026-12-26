@@ -128,7 +128,7 @@ proxy = "default"          # 显式指定才走代理组（一般不需要）
 | 快照回滚 | `synora snapshot rollback <job> <snapshot>` |
 | worker 列表 | `synora worker list --manager http://<manager> --token <token>` |
 | worker 停接新任务 | `synora worker retire <id> --manager ... --token ...` |
-| TUI | `synora tui -c /etc/synora/synora.toml`（自动加载 /etc/synora 配置） |
+| TUI | `synora tui`（自动加载管理配置，独立 Worker 使用 `/etc/synora/worker.toml` 中的连接信息，不在本机编辑管理配置） |
 
 所有命令同时支持 `--` 风格：`synora --check`、`synora --status`、
 `synora --run <job>`、`synora --stop <job>`、`synora --logs <job>`、
@@ -138,7 +138,7 @@ proxy = "default"          # 显式指定才走代理组（一般不需要）
 
 ```sh
 # 安装二进制
-install -m 0755 synora synora-manager synora-worker synora-tui /usr/local/bin/
+install -m 0755 synora synora-manager synora-worker /usr/local/bin/
 
 # 配置
 mkdir -p /etc/synora/jobs /var/lib/synora /var/log/synora
