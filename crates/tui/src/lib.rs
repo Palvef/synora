@@ -689,7 +689,7 @@ fn render_input(f: &mut Frame, app: &App) {
         Input::ProxyUrl { .. } => (" Add proxy ", "proxy url (http://… or socks5h://…): ", ""),
         Input::ProxyExpose { .. } => (
             " Add proxy ",
-            "expose address (optional, e.g. 0.0.0.0:4000): ",
+            "expose address (optional, e.g. 192.0.2.10:4000): ",
             "Enter = done",
         ),
         Input::JobName => (" New job ", "job name: ", ""),
@@ -831,35 +831,10 @@ fn detect_local_socks() -> Vec<u16> {
     }
 }
 
-fn toml_section_field(section: &str, key: &str) -> Option<String> {
-    for line in section.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix(key) else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix('=') else {
-            continue;
-        };
-        let value = rest.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(value);
-        if !value.is_empty() {
-            return Some(value.to_string());
-        }
-    }
-    None
-}
-
-/// Append/refresh a `[proxy.<name>]` table in the config file.
-/// SOCKS (cf-warp) defaults to an HTTP CONNECT expose so workers do not
-/// receive `socks5h://127.0.0.1`. Existing expose/auth lines are kept
-/// when the caller does not pass a new expose; auth is never generated
-/// automatically because rsync `RSYNC_PROXY=host:port` cannot send it.
+/// Update only the requested keys. In particular, preserve a configured
+/// listener, credentials, health check, environment and operator comments.
 fn upsert_proxy_section(
-    path: &PathBuf,
+    path: &std::path::Path,
     name: &str,
     kind: &str,
     url: &str,
@@ -867,70 +842,36 @@ fn upsert_proxy_section(
 ) -> Result<(), String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let header = format!("[proxy.{name}]");
-    let old_section = text.find(&header).map(|start| {
-        let end = text[start..]
-            .find("\n[")
-            .map(|i| start + i)
-            .unwrap_or(text.len());
-        text[start..end].to_string()
-    });
-    let expose = expose
-        .map(str::to_string)
-        .or_else(|| {
-            old_section
-                .as_deref()
-                .and_then(|section| toml_section_field(section, "expose"))
-        })
-        .or_else(|| {
-            if kind == "socks5h" {
-                Some("0.0.0.0:14000".into())
-            } else {
-                None
-            }
+    let mut doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| format!("invalid TOML in {}", path.display()))?;
+    let mut table = doc.as_table_mut();
+    for key in ["proxy", name] {
+        let entry = table.entry(key).or_insert_with(|| {
+            let mut next = toml_edit::Table::new();
+            next.set_implicit(true);
+            toml_edit::Item::Table(next)
         });
-    let expose_auth = old_section
-        .as_deref()
-        .and_then(|section| toml_section_field(section, "expose_auth"));
-    let mut section = format!("\n[proxy.{name}]\ntype = \"{kind}\"\nurl = \"{url}\"\n");
-    if let Some(e) = expose {
-        section.push_str(&format!("expose = \"{e}\"\n"));
+        table = entry
+            .as_table_mut()
+            .ok_or_else(|| format!("invalid proxy table {key}"))?;
     }
-    if let Some(a) = expose_auth {
-        section.push_str(&format!("expose_auth = \"{a}\"\n"));
+    if table.get("type").and_then(|v| v.as_str()) != Some(kind) {
+        table["type"] = toml_edit::value(kind);
     }
-
-    let new_text = if let Some(start) = text.find(&format!("[proxy.{name}]")) {
-        // Replace the existing section: from its header to the next
-        // `[section]` header (keep that newline) or EOF. The leading
-        // newline of `section` is only the ADD-branch separator —
-        // `text[..start]` already ends with the newline before the
-        // header, so both ends must be trimmed or every replace
-        // inserts one more blank line (idempotency: run N+1 == run N).
-        let end = text[start..]
-            .find("\n[")
-            .map(|i| start + i)
-            .unwrap_or(text.len());
-        format!(
-            "{}{}{}",
-            &text[..start],
-            section.trim_matches('\n'),
-            // Mid-file the next `[` header keeps one newline; at EOF keep
-            // exactly one trailing newline (else add-then-replace would
-            // differ by one byte and never stabilize).
-            if end == text.len() {
-                "\n"
-            } else {
-                &text[end..]
-            }
-        )
-    } else {
-        // Append with exactly one blank-line separator, even when the
-        // file does not end with a newline.
-        let sep = if text.ends_with('\n') { "" } else { "\n" };
-        format!("{text}{sep}{section}")
-    };
-    std::fs::write(path, new_text).map_err(|e| format!("write {}: {e}", path.display()))
+    if table.get("url").and_then(|v| v.as_str()) != Some(url) {
+        table["url"] = toml_edit::value(url);
+    }
+    if let Some(bind) = expose {
+        table["expose"] = toml_edit::value(bind);
+    } else if kind == "socks5h" && !table.contains_key("expose") {
+        table["expose"] = toml_edit::value(config::DEFAULT_WARP_EXPOSE);
+    }
+    let new_text = doc.to_string();
+    if text != new_text {
+        std::fs::write(path, new_text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Append a `[[jobs]]` entry to the config file (TUI "new job" form).
@@ -1744,7 +1685,8 @@ pub fn run(
 ) -> Result<(), String> {
     // The config path used for writes is the one that resolved (defaults to
     // /etc/synora/synora.toml when no -c is given).
-    let (resolved_path, url, token) = resolve_creds(config.clone(), manager, token)?;
+    let local_config = manager.is_none();
+    let (resolved_path, url, token) = resolve_creds(config, manager, token)?;
     let cfg_path = Some(resolved_path);
     let client = Client::new(&url, &token).map_err(|e| e.to_string())?;
 
@@ -1900,15 +1842,25 @@ pub fn run(
     }
 
     let mut app = App::new(cfg_path);
-    // Auto-register CF One / WARP on startup (self-register; do not add
-    // it by hand) — detect the local proxy port, add it to the config,
-    // hot-reload. Runs in the background so the console opens immediately;
-    // silent when nothing is running locally.
-    if let Some(cfg) = app.cfg_path.clone() {
+    // Discover a new local WARP installation only. Opening the console must
+    // never replace an existing route (including one defined by an include).
+    if let Some(cfg) = app.cfg_path.clone().filter(|_| local_config) {
         let client = client.clone();
         rt.spawn(async move {
-            if let Ok(_m) = register_cf_warp(&client, &Some(cfg)).await {
-                // notice is set on the next render via shared state
+            let configured = std::fs::read_to_string(&cfg)
+                .ok()
+                .and_then(|s| s.parse::<toml::Value>().ok())
+                .is_none_or(|doc| doc.get("proxy").and_then(|p| p.get("cf-warp")).is_some());
+            if configured {
+                return;
+            }
+            if let Some(routes) = bounded(client.list_proxies()).await {
+                if routes["proxies"]
+                    .as_array()
+                    .is_some_and(|list| !list.iter().any(|p| p["name"] == "cf-warp"))
+                {
+                    let _ = register_cf_warp(&client, &Some(cfg)).await;
+                }
             }
         });
     }
@@ -2154,7 +2106,9 @@ pub fn run(
                                         )?;
                                         let applied =
                                             client.reload().await.map_err(|e| e.to_string())?;
-                                        Ok::<String, String>(format!("proxy `{name}` added ({url}), reload applied {applied} job(s)"))
+                                        Ok::<String, String>(format!(
+                                            "proxy `{name}` added, reload applied {applied} job(s)"
+                                        ))
                                     },
                                     move |app, result| {
                                         app.notice = match result {
@@ -2882,7 +2836,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("[proxy.cf-warp]"));
         assert!(text.contains("socks5h://127.0.0.1:40000"));
-        assert!(text.contains("expose = \"0.0.0.0:14000\""));
+        assert!(text.contains("expose = \"127.0.0.1:14000\""));
         assert!(!text.contains("expose_auth"));
 
         // Replace it (re-register with a different port + expose).
@@ -2906,6 +2860,42 @@ mod tests {
     }
 
     #[test]
+    fn proxy_updates_preserve_auth_health_checks_and_comments() {
+        let dir = std::env::temp_dir().join(synora_core::RunId::new().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("synora.toml");
+        std::fs::write(
+            &path,
+            r#"[proxy.cf-warp]
+type = "socks5h"
+url = "socks5h://127.0.0.1:40000"
+expose = "192.0.2.10:14000"  # worker LAN
+expose_auth = 'example:secret'
+healthcheck = "https://example.com/"
+timeout = "8s"
+"#,
+        )
+        .unwrap();
+        upsert_proxy_section(
+            &path,
+            "cf-warp",
+            "socks5h",
+            "socks5h://127.0.0.1:40001",
+            None,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# worker LAN"));
+        let cfg: toml::Value = toml::from_str(&text).unwrap();
+        let proxy = &cfg["proxy"]["cf-warp"];
+        assert_eq!(proxy["expose"].as_str(), Some("192.0.2.10:14000"));
+        assert_eq!(proxy["expose_auth"].as_str(), Some("example:secret"));
+        assert_eq!(proxy["timeout"].as_str(), Some("8s"));
+        assert_eq!(proxy["healthcheck"].as_str(), Some("https://example.com/"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn proxy_section_upsert_is_idempotent() {
         let dir = std::env::temp_dir().join(format!("synora-tui-idem-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2914,7 +2904,7 @@ mod tests {
         std::fs::write(&path, seed).unwrap();
 
         // Existing section: two consecutive upserts must leave the file
-        // unchanged (each TUI open re-registers cf-warp).
+        // unchanged.
         upsert_proxy_section(&path, "a", "socks5h", "u1", None).unwrap();
         let once = std::fs::read_to_string(&path).unwrap();
         upsert_proxy_section(&path, "a", "socks5h", "u1", None).unwrap();

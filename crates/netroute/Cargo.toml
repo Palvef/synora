@@ -15,7 +15,7 @@ tracing.workspace = true
 thiserror.workspace = true
 time.workspace = true
 regex.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["socks"] }
 percent-encoding.workspace = true
 libc.workspace = true
 axum.workspace = true

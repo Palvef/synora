@@ -19,6 +19,9 @@ use std::path::PathBuf;
 /// Runtime directory for pid files. Logs stay in `[daemon] log_dir`.
 pub const DEFAULT_RUNTIME_DIR: &str = "/run/synora";
 
+/// Remote workers need an explicit reachable bind address in proxy.expose.
+pub const DEFAULT_WARP_EXPOSE: &str = "127.0.0.1:14000";
+
 pub fn runtime_dir() -> PathBuf {
     match std::env::var("SYNORA_RUNTIME_DIR") {
         Ok(p) if !p.trim().is_empty() => PathBuf::from(p),

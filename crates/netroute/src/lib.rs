@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use config::{EgressConfig, EgressGroupConfig, ProxyConfig, ProxyGroupConfig, ProxyKind};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
@@ -499,9 +499,7 @@ pub fn proxy_hostport(url: &str) -> String {
         .to_string()
 }
 
-/// Default HTTP CONNECT bind for manager-local SOCKS (cf-warp / WARP).
-/// Workers cannot reach `socks5h://127.0.0.1` on the manager host.
-pub const DEFAULT_WARP_EXPOSE: &str = "0.0.0.0:14000";
+pub use config::DEFAULT_WARP_EXPOSE;
 
 fn is_socks_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
@@ -520,14 +518,10 @@ fn is_loopback_host(url: &str) -> bool {
 }
 
 fn http_connect_from_expose(expose: &str, auth: &str) -> String {
-    let host = if let Some(lan) = lan_ipv4() {
-        expose
-            .replace("127.0.0.1", &lan)
-            .replace("0.0.0.0", &lan)
-            .replace("localhost", &lan)
-    } else {
-        expose.to_string()
-    };
+    let host = expose
+        .strip_prefix("0.0.0.0:")
+        .and_then(|port| lan_ipv4().map(|ip| format!("{ip}:{port}")))
+        .unwrap_or_else(|| expose.to_string());
     if auth.contains(':') {
         format!("http://{auth}@{host}")
     } else {
@@ -591,10 +585,7 @@ pub fn proxy_env(selection: &Selection) -> Vec<(String, String)> {
     out
 }
 
-/// Probe a Forward proxy: GET the probe URL through it. http:// goes via
-/// reqwest's proxy support; socks5h:// needs a manual SOCKS5 CONNECT + plain
-/// HTTP GET (reqwest's socks feature is not enabled). Returns the response
-/// body on success.
+/// Use the same HTTP(S) health check for HTTP and SOCKS proxies.
 async fn probe_forward(
     name: &str,
     url: &str,
@@ -604,29 +595,15 @@ async fn probe_forward(
     let timeout = Duration::from_secs(timeout_secs.max(1));
     let probe_url = healthcheck.map(str::to_string).unwrap_or_else(ip_probe_url);
     let started = Instant::now();
-    let body = if url.starts_with("socks5h://") {
-        match tokio::time::timeout(timeout, manual_socks5_get(url, &probe_url)).await {
-            Ok(Ok(b)) => Some(b),
-            Ok(Err(e)) => {
-                tracing::warn!(proxy = name, error = %e, "probe: socks5 probe failed");
-                None
-            }
-            Err(_) => {
-                tracing::warn!(proxy = name, "probe: socks5 probe timed out");
-                None
-            }
+    let body = match tokio::time::timeout(timeout, reqwest_get(url, &probe_url)).await {
+        Ok(Ok(body)) => Some(body),
+        Ok(Err(error)) => {
+            tracing::warn!(proxy = name, %error, "proxy probe failed");
+            None
         }
-    } else {
-        match tokio::time::timeout(timeout, reqwest_get(url, &probe_url)).await {
-            Ok(Ok(b)) => Some(b),
-            Ok(Err(e)) => {
-                tracing::warn!(proxy = name, error = %e, "probe: http probe failed");
-                None
-            }
-            Err(_) => {
-                tracing::warn!(proxy = name, "probe: http probe timed out");
-                None
-            }
+        Err(_) => {
+            tracing::warn!(proxy = name, "proxy probe timed out");
+            None
         }
     };
     // Failures still record when they were tried and how long they took —
@@ -647,127 +624,26 @@ async fn probe_forward(
     }
 }
 
-/// GET through an http(s) proxy via reqwest.
 async fn reqwest_get(proxy_url: &str, probe_url: &str) -> Result<String, RouteError> {
     let proxy = reqwest::Proxy::all(proxy_url)
-        .map_err(|e| RouteError::BadResponse(format!("invalid proxy url: {e}")))?;
-    let client = reqwest::Client::builder()
-        .proxy(proxy)
-        // The probe must go through the configured proxy — never through a
-        // leaked HTTP_PROXY env var on top (proxying the proxy breaks it).
-        .no_proxy()
-        .build()
-        .map_err(|e| RouteError::BadResponse(format!("client build: {e}")))?;
-    let resp = client.get(probe_url).send().await?;
+        .map_err(|_| RouteError::BadResponse("invalid proxy URL".into()))?;
+    // Setting an explicit proxy disables system discovery. Calling no_proxy()
+    // afterward clears even that explicit route.
+    let client = reqwest::Client::builder().proxy(proxy).build()?;
+    let mut resp = client
+        .get(probe_url)
+        .send()
+        .await
+        .map_err(|e| e.without_url())?;
     if !resp.status().is_success() {
         return Err(RouteError::BadResponse(format!("http {}", resp.status())));
     }
-    Ok(resp.text().await?)
-}
-
-/// Manual SOCKS5 (no-auth) CONNECT + plain HTTP GET. The probe URL is
-/// downgraded to plain http: this path can't speak TLS, and the default
-/// probe URL serves plaintext on http as well.
-async fn manual_socks5_get(proxy_url: &str, probe_url: &str) -> Result<String, RouteError> {
-    let (proxy_host, proxy_port) = url_host_port(proxy_url);
-    let (target_host, target_port) = url_host_port(probe_url);
-    let mut stream = TcpStream::connect((proxy_host.as_str(), proxy_port)).await?;
-    stream.set_nodelay(true).ok();
-
-    // greeting: SOCKS5, one method: no-auth
-    stream.write_all(&[0x05, 0x01, 0x00]).await?;
-    let mut method = [0u8; 2];
-    stream.read_exact(&mut method).await?;
-    if method[0] != 0x05 || method[1] != 0x00 {
-        return Err(RouteError::BadResponse(format!(
-            "SOCKS5 auth method {:#04x}",
-            method[1]
-        )));
-    }
-    // CONNECT request, domain (ATYP 0x03)
-    if target_host.len() > 255 {
-        return Err(RouteError::BadResponse("SOCKS5 host too long".to_string()));
-    }
-    let mut req = Vec::with_capacity(7 + target_host.len());
-    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, target_host.len() as u8]);
-    req.extend_from_slice(target_host.as_bytes());
-    req.extend_from_slice(&target_port.to_be_bytes());
-    stream.write_all(&req).await?;
-    // reply: ver, rep, rsv, atyp, then address+port
-    let mut head = [0u8; 10];
-    stream.read_exact(&mut head).await?;
-    if head[0] != 0x05 || head[1] != 0x00 {
-        return Err(RouteError::BadResponse(format!(
-            "SOCKS5 CONNECT failed: {:#04x}",
-            head[1]
-        )));
-    }
-    let total = match head[3] {
-        0x01 => 10, // IPv4
-        0x04 => 22, // IPv6
-        0x03 => {
-            // domain
-            let mut len = [0u8; 1];
-            stream.read_exact(&mut len).await?;
-            4 + 1 + len[0] as usize + 2
-        }
-        atyp => return Err(RouteError::BadResponse(format!("SOCKS5 reply ATYP {atyp}"))),
-    };
-    if total > 10 {
-        let mut rest = vec![0u8; total - 10];
-        stream.read_exact(&mut rest).await?;
-    }
-    // plain HTTP GET. Read headers, then the body — bounded by
-    // Content-Length when the server sends one, otherwise read to EOF (the
-    // probe timeout is the backstop). Relying on EOF alone deadlocks against
-    // proxies that don't propagate the close, so never wait for it.
-    let head =
-        format!("GET {probe_url} HTTP/1.0\r\nHost: {target_host}\r\nConnection: close\r\n\r\n");
-    stream.write_all(head.as_bytes()).await?;
-    let mut resp = Vec::new();
-    let mut buf = [0u8; 1024];
-    let header_end = loop {
-        let n = stream.read(&mut buf).await?;
-        if n == 0 {
-            break resp.len();
-        }
-        resp.extend_from_slice(&buf[..n]);
-        if resp.len() > MAX_BODY {
-            break resp.len();
-        }
-        if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-    let text = String::from_utf8_lossy(&resp[..header_end.min(resp.len())]);
-    let status = text.split("\r\n").next().unwrap_or("");
-    if !status.contains(" 200 ") {
-        return Err(RouteError::BadResponse(format!("HTTP {status}")));
-    }
-    let content_length = text
-        .lines()
-        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
-        .and_then(|l| l.split(':').nth(1))
-        .and_then(|v| v.trim().parse::<usize>().ok());
-    let mut body = resp.split_off(header_end.min(resp.len()));
-    match content_length {
-        Some(len) => {
-            while body.len() < len.min(MAX_BODY) {
-                let n = stream.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                body.extend_from_slice(&buf[..n]);
-            }
-            body.truncate(len.min(MAX_BODY));
-        }
-        None => loop {
-            let n = stream.read(&mut buf).await?;
-            if n == 0 || body.len() > MAX_BODY {
-                break;
-            }
-            body.extend_from_slice(&buf[..n]);
-        },
+    let mut body = Vec::new();
+    while body.len() < MAX_BODY {
+        let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url())? else {
+            break;
+        };
+        body.extend_from_slice(&chunk[..chunk.len().min(MAX_BODY - body.len())]);
     }
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
@@ -824,8 +700,7 @@ async fn connect_bound(src: IpAddr, target: &str) -> Result<(), RouteError> {
     Ok(())
 }
 
-/// Split a plain URL into (host, port). The manual SOCKS5 path can't speak
-/// TLS, so https:// probe URLs are downgraded to http (default port 80).
+/// Split a SOCKS proxy address into host and port.
 fn url_host_port(url: &str) -> (String, u16) {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let rest = rest.split(['/', '?', '#']).next().unwrap_or(rest);
@@ -911,6 +786,24 @@ async fn socks5_connect_tunnel(
     target_host: &str,
     target_port: u16,
 ) -> Result<TcpStream, RouteError> {
+    if target_host.is_empty() || target_host.len() > u8::MAX as usize {
+        return Err(RouteError::BadResponse(
+            "invalid SOCKS5 hostname length".into(),
+        ));
+    }
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        socks5_handshake(socks_url, target_host, target_port),
+    )
+    .await
+    .map_err(|_| RouteError::BadResponse("SOCKS5 handshake timed out".into()))?
+}
+
+async fn socks5_handshake(
+    socks_url: &str,
+    target_host: &str,
+    target_port: u16,
+) -> Result<TcpStream, RouteError> {
     let (proxy_host, proxy_port) = url_host_port(socks_url);
     let mut stream = TcpStream::connect((proxy_host.as_str(), proxy_port)).await?;
     stream.set_nodelay(true).ok();
@@ -928,7 +821,7 @@ async fn socks5_connect_tunnel(
     req.extend_from_slice(target_host.as_bytes());
     req.extend_from_slice(&target_port.to_be_bytes());
     stream.write_all(&req).await?;
-    let mut head = [0u8; 10];
+    let mut head = [0u8; 4];
     stream.read_exact(&mut head).await?;
     if head[0] != 0x05 || head[1] != 0x00 {
         return Err(RouteError::BadResponse(format!(
@@ -936,20 +829,14 @@ async fn socks5_connect_tunnel(
             head[1]
         )));
     }
-    let total = match head[3] {
-        0x01 => 10,
-        0x04 => 22,
-        0x03 => {
-            let mut len = [0u8; 1];
-            stream.read_exact(&mut len).await?;
-            4 + 1 + len[0] as usize + 2
-        }
+    let address_bytes = match head[3] {
+        0x01 => 4,
+        0x04 => 16,
+        0x03 => usize::from(stream.read_u8().await?),
         atyp => return Err(RouteError::BadResponse(format!("SOCKS5 reply ATYP {atyp}"))),
     };
-    if total > 10 {
-        let mut rest = vec![0u8; total - 10];
-        stream.read_exact(&mut rest).await?;
-    }
+    let mut rest = [0u8; 257];
+    stream.read_exact(&mut rest[..address_bytes + 2]).await?;
     Ok(stream)
 }
 
@@ -985,17 +872,23 @@ pub async fn serve_auth_proxy(
     } else {
         format!("Basic {}", base64_auth(user, pass))
     };
-    loop {
-        let Ok((client, addr)) = listener.accept().await else {
+    // Apply backpressure before accepting another pair of sockets.
+    let slots = Arc::new(Semaphore::new(2048));
+    let upstream: Arc<str> = Arc::from(upstream);
+    let expected: Arc<str> = Arc::from(expected);
+    while let Ok(permit) = slots.clone().acquire_owned().await {
+        let Ok((client, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let upstream = upstream.to_string();
+        let upstream = upstream.clone();
         let expected = expected.clone();
         tokio::spawn(async move {
-            let _ = addr;
+            let _permit = permit;
             let _ = serve_auth_proxy_conn(client, &upstream, &expected).await;
         });
     }
+    Ok(())
 }
 
 fn base64_auth(user: &str, pass: &str) -> String {
@@ -1027,25 +920,47 @@ fn base64_auth(user: &str, pass: &str) -> String {
     out
 }
 
+async fn read_proxy_head(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut limited = reader.take(8192);
+    let mut head = Vec::with_capacity(512);
+    while !head.ends_with(b"\r\n\r\n") {
+        if limited.limit() == 0 {
+            return Ok(None);
+        }
+        if limited.read_until(b'\n', &mut head).await? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(Some(head))
+}
+
 async fn serve_auth_proxy_conn(
-    mut client: TcpStream,
+    client: TcpStream,
     upstream: &str,
     expected_auth: &str,
 ) -> Result<(), RouteError> {
-    // Read one proxy request head. Any request body remains in the socket and
-    // is relayed by copy_bidirectional after the rewritten head.
-    let mut head = Vec::new();
-    let mut buf = [0u8; 1];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        client.read_exact(&mut buf).await?;
-        head.push(buf[0]);
-        if head.len() > 8192 {
-            let _ = client
-                .write_all(b"HTTP/1.1 413 Payload Too Large\r\n\r\n")
-                .await;
-            return Ok(());
-        }
-    }
+    // Keep the buffered reader for the relay: the last read can also contain
+    // part of the request body or the first bytes of a tunnel.
+    let mut client = tokio::io::BufReader::with_capacity(2048, client);
+    let head =
+        match tokio::time::timeout(Duration::from_secs(15), read_proxy_head(&mut client)).await {
+            Ok(Ok(Some(head))) => head,
+            Ok(Ok(None)) => {
+                let _ = client
+                    .write_all(b"HTTP/1.1 413 Payload Too Large\r\n\r\n")
+                    .await;
+                return Ok(());
+            }
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                let _ = client
+                    .write_all(b"HTTP/1.1 408 Request Timeout\r\n\r\n")
+                    .await;
+                return Ok(());
+            }
+        };
     let text = String::from_utf8_lossy(&head);
     let mut lines = text.lines();
     let request = lines.next().unwrap_or("");
@@ -1696,8 +1611,7 @@ mod tests {
         let env = dispatch_proxy_env(Some(&cfg), &sel);
         let map: HashMap<&str, &str> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let all = *map.get("ALL_PROXY").expect("ALL_PROXY");
-        assert!(all.starts_with("http://"), "{all}");
-        assert!(all.ends_with(":14000"), "{all}");
+        assert_eq!(all, "http://127.0.0.1:14000");
         assert!(!all.contains("socks"), "{all}");
         assert_eq!(map.get("HTTP_PROXY").copied(), Some(all));
         assert!(!map
@@ -1767,6 +1681,85 @@ mod tests {
             "127.0.0.1:40000"
         );
         assert_eq!(proxy_hostport("172.17.0.1:5354"), "172.17.0.1:5354");
+    }
+
+    #[tokio::test]
+    async fn proxy_head_is_bounded_and_preserves_early_body_bytes() {
+        let mut stream = tokio::io::BufReader::with_capacity(
+            7,
+            &b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody"[..],
+        );
+        let head = read_proxy_head(&mut stream).await.unwrap().unwrap();
+        assert!(head.ends_with(b"\r\n\r\n"));
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"body");
+        let bytes = vec![b'x'; 16384];
+        let mut stream = &bytes[..];
+        assert!(read_proxy_head(&mut stream).await.unwrap().is_none());
+        assert_eq!(stream.len(), 8192);
+    }
+
+    #[tokio::test]
+    async fn health_probe_must_reach_the_configured_http_proxy_and_bound_the_body() {
+        let (target, task) = spawn_http_target().await;
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let reply = tokio::spawn(async move {
+            let (mut conn, _) = proxy.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(conn.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"GET http://"));
+            let body = "p".repeat(MAX_BODY * 2);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            conn.write_all(response.as_bytes()).await.unwrap();
+        });
+        let body = tokio::time::timeout(
+            Duration::from_secs(3),
+            reqwest_get(&format!("http://{addr}"), &format!("http://{target}/probe")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(body.len(), MAX_BODY);
+        assert!(body.bytes().all(|b| b == b'p'));
+        reply.await.unwrap();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn socks_reply_consumes_only_the_variable_length_bound_address() {
+        for addr in [
+            vec![3, 1, b'x'],
+            vec![3, 4, b't', b'e', b's', b't'],
+            vec![4; 17],
+        ] {
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen = proxy.local_addr().unwrap();
+            let reply = tokio::spawn(async move {
+                let (mut conn, _) = proxy.accept().await.unwrap();
+                conn.read_exact(&mut [0; 3]).await.unwrap();
+                conn.write_all(&[5, 0]).await.unwrap();
+                conn.read_exact(&mut [0; 11]).await.unwrap();
+                let mut response = vec![5, 0, 0];
+                response.extend(addr);
+                response.extend([0, 80, b'o', b'k']);
+                conn.write_all(&response).await.unwrap();
+            });
+            let mut stream = socks5_connect_tunnel(&format!("socks5h://{listen}"), "test", 80)
+                .await
+                .unwrap();
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, b"ok");
+            reply.await.unwrap();
+        }
     }
 
     #[tokio::test]

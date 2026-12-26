@@ -15,21 +15,22 @@ Worker 普通停止时进入临时 `STOPPING` 状态，继续为正在执行的�
 1. 在本机安装 Cloudflare WARP / CF One 客户端并启动（它会在本机监听一个
    本地 SOCKS5 端口，常见 40000）。
 2. 运行 TUI：`synora tui -c /etc/synora/synora.toml`。
-3. **TUI 启动时会自动探测本机常见本地代理端口**（40000/40001/1080/10808/
-   7890/7891/2080/8899），发现 WARP 端口后自动写入配置 `[proxy.cf-warp]`
-   并调用 reload 加入 manager——无需任何手动操作。
-4. 也可以进 Proxies 面板（F3）按 `w` 手动触发一次注册。
+3. 本机配置和 Manager 均未注册 `cf-warp` 时，TUI 启动后会探测本机代理端口。
+   发现 WARP 后会写入 `[proxy.cf-warp]` 并调用 reload。指定 `--manager`
+   时跳过自动注册。
+4. 在 Proxies 面板（F3）按 `w` 可手动重新探测端口，保留认证、监听和健康检查设置。
+   首次启用转发或修改监听地址后，重启 Manager 启用新监听。
 
-> **远端 worker 要用 manager 的代理出口时，`[proxy.<name>]` 的 `expose`
-> 必须监听 LAN 地址**（如 `0.0.0.0:4000`，配 `expose_auth` 用户名:密码做
-> 认证）；只听 127.0.0.1 的话其他机器的 worker 连不上。
+> 本机 SOCKS5 默认只在 `127.0.0.1:14000` 转发。远端 Worker 需要
+> `[proxy.<name>]` 的 `expose` 监听可达的 Manager 内网地址，并限制访问来源。
+> HTTP 客户端可用 `expose_auth` 认证。原生 rsync 的 `RSYNC_PROXY` 只接收主机和端口。
 
 注册完成后 `curl -H "Authorization: Bearer <token>" http://<manager>/api/v1/proxies`
 可以看到 cf-warp 的延迟（latency_ms）、出口 IP（egress_ip）、健康状态。
 
 > 探测是每 30s 一轮：延迟 = 通过代理请求探测页的耗时；出口 IP = 代理对外
 > 显示的地址（探测页回显）。`expose` 可以把本地 WARP 端点转发暴露成
-> 其他地址供机器上的程序使用（如 `0.0.0.0:4000`）。
+> 内网地址供 Worker 使用（如 `192.168.1.10:14000`）。
 
 ### 手动注册（等效）
 

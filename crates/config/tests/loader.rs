@@ -494,7 +494,7 @@ fn tls_requires_both_cert_and_key() {
 }
 
 #[test]
-fn socks5h_defaults_http_connect_expose() {
+fn socks5h_defaults_to_local_http_connect() {
     let dir = temp_dir("warp-expose");
     write(
         &dir,
@@ -507,7 +507,29 @@ url = "socks5h://127.0.0.1:40000"
     );
     let cfg = load(&dir).unwrap();
     let proxy = cfg.proxies.get("cf-warp").expect("cf-warp");
-    assert_eq!(proxy.expose.as_deref(), Some("0.0.0.0:14000"));
+    assert_eq!(proxy.expose.as_deref(), Some("127.0.0.1:14000"));
+}
+
+#[test]
+fn invalid_expose_auth_cannot_silently_disable_authentication() {
+    let dir = temp_dir("bad-proxy-auth");
+    for bad in [r#""invalid-secret""#, r#""user:""#, r#"":password""#, "42"] {
+        write(
+            &dir,
+            "synora.toml",
+            &format!(
+                r#"
+[proxy.example]
+url = "http://127.0.0.1:3128"
+expose = "192.0.2.5:14000"
+expose_auth = {bad}
+"#
+            ),
+        );
+        let message = load(&dir).unwrap_err().to_string();
+        assert!(message.contains("expose_auth"));
+        assert!(!message.contains("invalid-secret"));
+    }
 }
 
 #[test]

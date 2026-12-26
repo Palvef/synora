@@ -1040,12 +1040,23 @@ fn parse_proxies(root: &RootDoc) -> Result<(ProxyMap, ProxyGroupMap), ConfigErro
                             || lower.contains("[::1]")
                             || lower.contains("0.0.0.0"))
                     {
-                        // Workers cannot use manager-local SOCKS. Default an
-                        // HTTP CONNECT expose the manager will serve.
-                        expose = Some("0.0.0.0:14000".into());
+                        expose = Some(crate::DEFAULT_WARP_EXPOSE.into());
                     }
                 }
             }
+            let expose_auth = t
+                .get("expose_auth")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|s| s.split_once(':').is_some_and(|(user, pass)| {
+                            !user.trim().is_empty() && !pass.trim().is_empty()
+                        }))
+                        .map(String::from)
+                        .ok_or_else(|| ConfigError::new("<config>", 0,
+                            format!("[proxy.{name}].expose_auth requires a non-empty user and password separated by ':'")))
+                })
+                .transpose()?;
             proxies.insert(
                 name.clone(),
                 ProxyConfig {
@@ -1055,10 +1066,7 @@ fn parse_proxies(root: &RootDoc) -> Result<(ProxyMap, ProxyGroupMap), ConfigErro
                         .and_then(|v| v.as_str())
                         .map(String::from),
                     expose,
-                    expose_auth: t
-                        .get("expose_auth")
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
+                    expose_auth,
                     timeout: t
                         .get("timeout")
                         .and_then(|v| v.as_str())

@@ -208,8 +208,11 @@ HTTP 同步区分三种结果：
 
 Manager 支持将无认证 SOCKS5 上游或 HTTP 代理（可带认证）转发到 `expose`。
 远程 Worker 会领取该监听地址及 `expose_auth`，注入大小写的
-`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`；未设置 `expose` 时直接注入上游 URL。
-远程 Worker 使用的监听地址应为 Manager 的可达 IP，端口不能与上游监听冲突。
+`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`。本机回环 SOCKS5 的转发地址默认是
+`127.0.0.1:14000`，其他上游未设置 `expose` 时直接注入上游 URL。
+远程 Worker 需要把 `expose` 设置为可达的 Manager 内网地址，端口不能与上游监听冲突。
+显式设置的 `expose_auth` 必须包含非空的用户名和密码。每个监听最多同时转发
+2048 条连接，请求头最多 8 KiB，读取请求头和建立上游连接各限 15 秒。
 新增或修改监听地址需重启 Manager；运行中的任务沿用原 assignment，下次领取时生效。
 普通 HTTP 请求逐连接转发，HTTPS CONNECT 隧道保持长连接。
 
