@@ -1600,16 +1600,12 @@ mod tests {
     // --- helpers ------------------------------------------------------
 
     fn unique_dir() -> PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("synora-httpfetch-test-{}", std::process::id()));
-        let dir = root.join(format!(
-            "{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+        // Parallel delete tests can observe exactly the same wall-clock tick.
+        let dir = std::env::temp_dir().join(format!(
+            "synora-httpfetch-test-{}",
+            synora_core::RunId::new()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
         dir
     }
 
