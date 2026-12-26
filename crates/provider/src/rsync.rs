@@ -342,9 +342,43 @@ const STAGE1_PROFILES: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Two-stage rsync (tunasync convention): stage 1 syncs a small publishable
-/// subset using the profile filters (must exit 0), stage 2 syncs the full
-/// mirror (success_exit_codes apply). A stage-1 failure aborts the run.
+/// Stage 1 must honor the same file selection without inheriting deletion
+/// or other stage-2 actions. Keep ordered rules and their operands together.
+fn apply_two_stage_options(
+    cmd: &mut Command,
+    options: &[String],
+    full_pass: bool,
+) -> Result<(), ProviderError> {
+    const FILTERS: [&str; 5] = [
+        "--filter",
+        "--include",
+        "--exclude",
+        "--include-from",
+        "--exclude-from",
+    ];
+    let mut args = options.iter().map(String::as_str);
+    while let Some(opt) = args.next() {
+        if opt == "-f" || FILTERS.contains(&opt) {
+            let value = args
+                .next()
+                .ok_or_else(|| ProviderError::Config(format!("missing argument to rsync {opt}")))?;
+            let flag = if opt == "-f" { "--filter" } else { opt };
+            cmd.arg(rewrite_worker_local_path(&format!("{flag}={value}")));
+        } else if full_pass
+            || matches!(opt, "-F" | "-FF")
+            || opt.starts_with("-f")
+            || opt
+                .split_once('=')
+                .is_some_and(|(k, _)| FILTERS.contains(&k))
+        {
+            cmd.arg(rewrite_worker_local_path(opt));
+        }
+    }
+    Ok(())
+}
+
+/// Stage 1 defers repository metadata and must exit 0. The full pass
+/// publishes metadata and applies the configured success exit codes.
 pub struct TwoStageRsyncProvider {
     pub options: Vec<String>,
     pub exclude: Vec<String>,
@@ -381,14 +415,14 @@ impl TwoStageRsyncProvider {
         // proxy env, egress, family, stats, source and dest. Excludes apply
         // to BOTH stages (excluded data must never enter the mirror); the
         // delete cap stays stage-2-only because stage 1 has no --delete.
-        let tail = |cmd: &mut Command, with_delete_cap: bool| {
+        let tail = |cmd: &mut Command, full_pass: bool| -> Result<(), ProviderError> {
             if upstream.starts_with("rsync://") {
                 cmd.arg("--contimeout=120");
             }
             for pat in &self.exclude {
                 cmd.arg(format!("--exclude={pat}"));
             }
-            if with_delete_cap {
+            if full_pass {
                 if let Some(max) = ctx.job.safety.max_delete_files {
                     cmd.arg(format!("--max-delete={max}"));
                 }
@@ -406,8 +440,10 @@ impl TwoStageRsyncProvider {
                 }
                 _ => {}
             }
+            apply_two_stage_options(cmd, &self.options, full_pass)?;
             cmd.arg("--stats");
             cmd.arg(&source).arg(&dest);
+            Ok(())
         };
 
         // Stage 1: the publishable subset (tunasync stage1Options + profile).
@@ -417,7 +453,7 @@ impl TwoStageRsyncProvider {
         for f in profile {
             cmd.arg(f);
         }
-        tail(&mut cmd, false);
+        tail(&mut cmd, false)?;
         let (code, _out, err) = run_rsync(ctx, &mut cmd).await?;
         if code != 0 {
             let detail = String::from_utf8_lossy(&err).trim().to_string();
@@ -434,12 +470,7 @@ impl TwoStageRsyncProvider {
         // Stage 2: the full mirror (tunasync stage2Options + job options).
         let mut cmd = Command::new("rsync");
         apply_tunasync_defaults(&mut cmd, true);
-        tail(&mut cmd, true);
-        // Options come after excludes: a user --include can still pull a
-        // path back in (same order as the single rsync provider).
-        for opt in &self.options {
-            cmd.arg(rewrite_worker_local_path(opt));
-        }
+        tail(&mut cmd, true)?;
         let (code, stdout, stderr) = run_rsync(ctx, &mut cmd).await?;
         let (transferred, total_size) = RsyncProvider::parse_stats(&stdout);
         let result = SyncResult {
@@ -482,7 +513,44 @@ impl TwoStageRsyncProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_tunasync_defaults, rewrite_worker_local_path, rsync_proxy_hostport};
+    use super::{
+        apply_tunasync_defaults, apply_two_stage_options, rewrite_worker_local_path,
+        rsync_proxy_hostport,
+    };
+
+    #[test]
+    fn first_pass_copies_only_ordered_filters() {
+        let mut cmd = tokio::process::Command::new("rsync");
+        let options = [
+            "--delete",
+            "--include",
+            "pool/",
+            "--exclude-from=/rules",
+            "--delete-excluded",
+            "-f",
+            "- *.rpm",
+            "-f- debug/",
+            "-F",
+            "-FF",
+            "--max-delete=3",
+            "--include-from",
+            "/allow",
+            "--filter=merge /more",
+        ]
+        .map(String::from);
+        apply_two_stage_options(&mut cmd, &options, false).unwrap();
+        assert!(cmd.as_std().get_args().eq([
+            "--include=pool/",
+            "--exclude-from=/rules",
+            "--filter=- *.rpm",
+            "-f- debug/",
+            "-F",
+            "-FF",
+            "--include-from=/allow",
+            "--filter=merge /more"
+        ]));
+        assert!(apply_two_stage_options(&mut cmd, &["--filter".into()], false).is_err());
+    }
 
     #[test]
     fn defaults_match_tunasync_and_protect_staging_dir() {

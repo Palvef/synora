@@ -94,10 +94,11 @@
 
 ### two-stage-rsync（与 tunasync 的 two-stage-rsync provider 一致）
 
-两遍同步：**阶段 1** 用 profile 过滤器先同步一小部分可发布子集（`-aH --no-o --no-g
---safe-links --stats` + profile 过滤规则，必须退出码 0，失败即任务失败）；**阶段 2**
-完整同步（追加 `--delete --delete-after --delay-updates` + job 的 `options`，
-`success_exit_codes` 判定适用）。profile 规则取自 tunasync（ftpsync 参考实现）。
+**阶段 1** 先同步软件包，按 profile 推迟发布索引和 Release 等元数据，退出码必须为 0。
+两个阶段均应用 `exclude` 以及 `options` 中的 `--filter`、`-f`、`-F`、`-FF`、
+`--include`、`--exclude`、`--include-from` 和 `--exclude-from`，避免先下载再删除。
+**阶段 2** 完整同步，应用其余 `options` 和 `--delete --delete-after --delay-updates`，
+按 `success_exit_codes` 判定结果。
 
 | 字段 | 类型 | 默认 | 说明 |
 |---|---|---|---|

@@ -726,6 +726,57 @@ statistics = "filesystem"
 }
 
 #[tokio::test]
+async fn two_stage_rsync_never_transfers_excluded_packages() {
+    let dir = temp_dir("rsync-two");
+    let repo = dir.join("repo/rsync");
+    write(&dir, "upstream/pool/new-dbg_1_amd64.deb", "excluded");
+    write(&dir, "upstream/pool/php-dbg-1.rpm", "normal");
+    write(&dir, "upstream/debug/drop.rpm", "excluded");
+    write(&dir, "upstream/pool/skip.txt", "excluded");
+    write(&dir, "upstream/dists/stable/Release", "release");
+    write(&repo, "pool/stale-dbg_1_amd64.deb", "stale");
+    let rules = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../synora-scripts/helpers/package-filters.rules");
+    write(
+        &dir,
+        "jobs/r.toml",
+        &format!(
+            r#"[[jobs]]
+name = "r"
+schedule = "startup"
+provider = "two-stage-rsync"
+upstream = "{}"
+storage = "{}"
+stage1_profile = "debian"
+options = ["--filter", "merge {}", "--exclude=skip.txt"]
+"#,
+            dir.join("upstream").display(),
+            repo.display(),
+            rules.display()
+        ),
+    );
+    write(&dir, "synora.toml", &config_text(&dir));
+    let engine = engine_for(&dir).await;
+    engine.sync_config().await.unwrap();
+    let run_id = engine.dispatch("r", true).await.unwrap();
+    let status = wait_terminal(&engine, &run_id, 30).await;
+    let log = std::fs::read_to_string(dir.join("logs/r/current.log")).unwrap();
+    assert_eq!(status, synora_core::job::JobStatus::Success, "{log}");
+    assert!(repo.join("pool/php-dbg-1.rpm").is_file());
+    assert!(repo.join("dists/stable/Release").is_file());
+    assert!(!repo.join("pool/stale-dbg_1_amd64.deb").exists());
+    assert!(log.contains("pool/php-dbg-1.rpm"));
+    for name in [
+        "pool/new-dbg_1_amd64.deb",
+        "debug/drop.rpm",
+        "pool/skip.txt",
+    ] {
+        assert!(!log.contains(name), "unexpected transfer of {name}: {log}");
+        assert!(!repo.join(name).exists());
+    }
+}
+
+#[tokio::test]
 async fn stop_job_cancels_running_script() {
     let dir = temp_dir("cancel");
     write(
