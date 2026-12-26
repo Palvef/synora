@@ -392,8 +392,7 @@ async fn run_once_inner(
         }
     }
 
-    // cgroup scope: MUST be a child of this process's cgroup, otherwise
-    // attaching rsync/git fails with EPERM and CPU/memory stay empty.
+    // Keep job scopes within the service's delegated cgroup hierarchy.
     let cg_base = crate::cgroup::current_cgroup_dir()
         .or_else(|| storage_ctx.map(|c| c.cgroup_base.clone()))
         .unwrap_or_else(|| std::path::PathBuf::from("/sys/fs/cgroup/synora"));
@@ -813,8 +812,17 @@ async fn run_once_inner(
 /// cgroup scope handle implementing the provider's attach trait.
 struct CgroupHandle(std::path::PathBuf);
 impl provider::CgroupScopeRef for CgroupHandle {
+    fn open_procs(&self) -> Option<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.0.join("cgroup.procs"))
+            .ok()
+    }
+
     fn attach(&self, pid: u32) {
-        let _ = std::fs::write(self.0.join("cgroup.procs"), pid.to_string());
+        if let Err(error) = std::fs::write(self.0.join("cgroup.procs"), pid.to_string()) {
+            tracing::warn!(pid, %error, "could not attach provider to job cgroup");
+        }
     }
 }
 

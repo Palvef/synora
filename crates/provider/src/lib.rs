@@ -16,6 +16,11 @@ use tokio::io::AsyncReadExt;
 /// (shell + grandchildren) can be killed on cancel.
 /// Lightweight handle the engine provides; the provider attaches children.
 pub trait CgroupScopeRef: Send + Sync {
+    /// Open the membership file in the parent for race-free attachment
+    /// before exec. Other scope implementations may attach by PID.
+    fn open_procs(&self) -> Option<std::fs::File> {
+        None
+    }
     fn attach(&self, pid: u32);
 }
 
@@ -75,11 +80,28 @@ pub(crate) fn spawn_group(
             });
         }
     }
+    let mut attach_by_pid = ctx.cgroup.as_ref();
+    #[cfg(target_os = "linux")]
+    if let Some(procs) = attach_by_pid.and_then(|cg| cg.open_procs()) {
+        use std::os::fd::AsRawFd;
+        // The provider may fork before Command::spawn returns. Writing zero
+        // moves the calling child into its scope before any provider code
+        // runs. The descriptor is CLOEXEC and write(2) is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::write(procs.as_raw_fd(), b"0".as_ptr().cast(), 1) != 1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        attach_by_pid = None;
+    }
     let child = cmd
         .spawn()
         .map_err(|e| ProviderError::Spawn(e.to_string()))?;
     if let Some(pid) = child.id() {
-        if let Some(cg) = &ctx.cgroup {
+        if let Some(cg) = attach_by_pid {
             cg.attach(pid);
         }
         if let Some(usage) = &ctx.usage {

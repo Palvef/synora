@@ -243,7 +243,16 @@ Manager 支持将无认证 SOCKS5 上游或 HTTP 代理（可带认证）转发�
 
 | 配置项 | 类型 | 说明 |
 |---|---|---|
-| `base_path` | `string` | cgroup 基路径（v2） |
+| `base_path` | `string` | 无法定位当前进程的 cgroup v2 目录时使用的备用路径 |
+
+原生同步子进程的 CPU 和内存限制依赖 cgroup v2。随版本更新
+`deploy/systemd/synora-worker.service`，执行 `systemctl daemon-reload` 后重启 Worker。
+在 systemd 254 及以上版本中，`DelegateSubgroup=synora-supervisor` 将 Worker 放入
+单独的子组。各任务在同级目录运行，使用 `memory.max` 和 `cpu.max`。
+控制器不可用时，检查 Worker 日志中的限额写入告警。
+
+Docker 任务由 Docker 设置容器限额。HTTP Provider 在 Worker 进程内运行，
+无法通过子进程 cgroup 隔离单个 HTTP 任务。可用 `threads` 控制并发请求。
 
 ## `[notification]`（可选 webhook）
 

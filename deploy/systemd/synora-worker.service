@@ -5,14 +5,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# cgroup v2 scope base used by job resource limits (mirrors tunasync's
-# cgcreate ExecStartPre).
-PermissionsStartOnly=true
-ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/synora
-ExecStartPre=/bin/chmod 777 /sys/fs/cgroup/synora
+# systemd 254+ keeps the supervisor in a leaf, allowing the service's
+# delegated parent to enable CPU and memory controllers for job scopes.
+Delegate=yes
+DelegateSubgroup=synora-supervisor
 ExecStart=/usr/local/bin/synora-worker -c /etc/synora/worker.toml
 ExecReload=/bin/true
-ExecStopPost=/bin/sh -c 'rmdir /sys/fs/cgroup/synora 2>/dev/null || true'
 # SIGTERM asks the worker to drain. Signal only the main process, keep its
 # rsync/script children alive, and do not impose a deadline on active syncs.
 KillMode=mixed
@@ -24,6 +22,5 @@ RestartSec=10
 User=root
 Group=root
 LimitNOFILE=65536
-Delegate=yes
 [Install]
 WantedBy=multi-user.target

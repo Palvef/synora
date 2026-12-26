@@ -1,9 +1,5 @@
-//! cgroup v2 scopes for run resource limits (user-requested feature;
-//! tunasync has the same per-mirror memory_limit). Each run gets a scope
-//! `<base>/synora/<job>-<run8>` with memory.max / cpu.max; the spawned child
-//! is attached via cgroup.procs (children inherit on fork). Scope is removed
-//! after the run. cgroup v1 or missing mounts degrade to "no limits" with a
-//! warning — never fail the run because of it.
+//! cgroup v2 scopes for provider subprocesses. With systemd delegation the
+//! worker and its run scopes occupy separate leaves of the service cgroup.
 
 use std::path::{Path, PathBuf};
 
@@ -28,12 +24,16 @@ impl CgroupScope {
         let path = base.join(format!("{job}-{short}"));
         std::fs::create_dir_all(&path).ok()?;
         if let Some(mem) = memory_limit {
-            let _ = std::fs::write(path.join("memory.max"), mem.to_string());
+            if let Err(error) = std::fs::write(path.join("memory.max"), mem.to_string()) {
+                tracing::warn!(job, %error, "could not apply cgroup memory limit");
+            }
         }
         if let Some(cpu) = cpu_limit {
             // cpu.max: "QUOTA PERIOD" in microseconds; period fixed at 100ms.
             let quota = (cpu * 100_000.0) as u64;
-            let _ = std::fs::write(path.join("cpu.max"), format!("{quota} 100000"));
+            if let Err(error) = std::fs::write(path.join("cpu.max"), format!("{quota} 100000")) {
+                tracing::warn!(job, %error, "could not apply cgroup CPU limit");
+            }
         }
         Some(CgroupScope { path })
     }
@@ -49,9 +49,10 @@ impl CgroupScope {
         Ok(())
     }
 
-    /// Current memory usage (bytes) + accumulated CPU seconds, for metrics.
+    /// Peak memory (current usage on older kernels) and cumulative CPU seconds.
     pub fn usage(&self) -> Option<(u64, f64)> {
-        let mem = std::fs::read_to_string(self.path.join("memory.current"))
+        let mem = std::fs::read_to_string(self.path.join("memory.peak"))
+            .or_else(|_| std::fs::read_to_string(self.path.join("memory.current")))
             .ok()?
             .trim()
             .parse::<u64>()
@@ -80,9 +81,21 @@ fn is_cgroup_v2() -> bool {
     Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
 }
 
-/// Directory of this process's cgroup v2. Job scopes must be created as
-/// *children* of it — moving a pid from systemd's service cgroup into
-/// `/sys/fs/cgroup/synora/...` is EPERM, so rsync/git never got sampled.
+// DelegateSubgroup puts the worker in a leaf. Its empty service parent can
+// enable domain controllers for the worker and each job. Never climb out of
+// a standalone process's cgroup or into a system slice.
+fn scope_base(current: &Path) -> &Path {
+    if current.ends_with("synora-supervisor") {
+        if let Some(parent) = current
+            .parent()
+            .filter(|p| p.extension().is_some_and(|ext| ext == "service"))
+        {
+            return parent;
+        }
+    }
+    current
+}
+
 pub fn current_cgroup_dir() -> Option<PathBuf> {
     let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let rel = text.lines().find_map(|l| l.strip_prefix("0::"))?;
@@ -92,11 +105,52 @@ pub fn current_cgroup_dir() -> Option<PathBuf> {
     } else {
         PathBuf::from("/sys/fs/cgroup").join(rel)
     };
-    if dir.join("cgroup.controllers").exists() || dir.exists() {
-        // Enable memory/cpu on the parent so children can use them.
-        let _ = std::fs::write(dir.join("cgroup.subtree_control"), "+memory +cpu +pids");
-        Some(dir)
-    } else {
-        None
+    let base = scope_base(&dir);
+    if !base.is_dir() {
+        return None;
+    }
+    if base != dir {
+        let control = base.join("cgroup.subtree_control");
+        let enabled = std::fs::read_to_string(&control).unwrap_or_default();
+        for name in ["memory", "cpu"] {
+            if !enabled.split_ascii_whitespace().any(|c| c == name) {
+                if let Err(error) = std::fs::write(&control, format!("+{name}")) {
+                    tracing::warn!(controller = name, %error, "cannot enable delegated cgroup controller");
+                }
+            }
+        }
+    }
+    Some(base.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scopes_use_the_delegated_unit_only_for_its_supervisor() {
+        let unit = Path::new("/sys/fs/cgroup/system.slice/synora-worker.service");
+        assert_eq!(scope_base(&unit.join("synora-supervisor")), unit);
+        for path in [
+            unit.to_owned(),
+            unit.join("other"),
+            PathBuf::from("/sys/fs/cgroup/other.slice/synora-supervisor"),
+            PathBuf::from("/sys/fs/cgroup/synora-supervisor"),
+        ] {
+            assert_eq!(scope_base(&path), path);
+        }
+    }
+
+    #[test]
+    fn finished_child_reports_peak_memory_even_after_rss_is_released() {
+        let dir = std::env::temp_dir().join(synora_core::RunId::new().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let scope = CgroupScope { path: dir.clone() };
+        std::fs::write(dir.join("cpu.stat"), "usage_usec 500000\n").unwrap();
+        std::fs::write(dir.join("memory.current"), "1234").unwrap();
+        assert_eq!(scope.usage(), Some((1234, 0.5)));
+        std::fs::write(dir.join("memory.peak"), "8192").unwrap();
+        assert_eq!(scope.usage(), Some((8192, 0.5)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
