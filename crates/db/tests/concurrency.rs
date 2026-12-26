@@ -76,6 +76,19 @@ async fn exercise(db: Db, connections: Vec<Db>) {
         .await
         .unwrap());
     assert!(store.renew_run_lease(&run.id, worker, token).await.unwrap());
+    store
+        .insert_log_fenced(&run.id, worker, token, "job-1", "wrong job")
+        .await
+        .unwrap();
+    assert_eq!(store.latest_log_content("job-0").await.unwrap(), None);
+    store
+        .insert_log_fenced(&run.id, worker, token, "job-0", "running")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.latest_log_content("job-0").await.unwrap().as_deref(),
+        Some("running")
+    );
     assert!(
         !store.expire_run(&run.id, 0).await.unwrap(),
         "renewed lease must survive stale reaper selection"
@@ -106,6 +119,14 @@ async fn exercise(db: Db, connections: Vec<Db>) {
     assert!(store.claim_run(&run.id, worker).await.unwrap());
     let next = store.get_run(&run.id).await.unwrap().unwrap();
     assert_ne!(next.lease_token, run.lease_token);
+    store
+        .insert_log_fenced(&run.id, worker, token, "job-0", "old assignment")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.latest_log_content("job-0").await.unwrap().as_deref(),
+        Some("running")
+    );
     assert!(!store
         .finish_active_run_fenced(
             &run.id,
@@ -185,6 +206,37 @@ async fn exercise(db: Db, connections: Vec<Db>) {
         store.reconcile_worker_run_counts(None).await.unwrap().len(),
         100
     );
+    // The most recent completion, start, successful sync and size can all
+    // belong to different assignments. A queued run must not obscure them.
+    db.execute("INSERT INTO jobs (name,provider,provider_config,storage_path,updated_at) VALUES ('history','rsync','{}','/history',0),('empty','rsync','{}','/empty',0)", &[]).await.unwrap();
+    db.execute("INSERT INTO job_runs (id,job_id,status,worker_id,created_at,started_at,finished_at,size_after,memory_bytes,cpu_seconds) VALUES
+        ('a','history','SUCCESS','worker-1',1,2,3,100,NULL,NULL),
+        ('b','history','SUCCESS_WITH_WARNINGS','worker-2',4,5,7,NULL,NULL,NULL),
+        ('c','history','FAILED','worker-3',6,8,10,NULL,512,2.25),
+        ('d','history','SYNCING','worker-4',11,12,NULL,NULL,NULL,NULL),
+        ('e','history','QUEUED',NULL,13,NULL,NULL,NULL,NULL,NULL)", &[]).await.unwrap();
+    let all = store.latest_run_stats().await.unwrap();
+    assert!(!all.iter().any(|s| s.job_id == "empty"));
+    let record = all.iter().find(|s| s.job_id == "history").unwrap();
+    assert_eq!(record.last_start, Some(12));
+    assert_eq!(record.last_success, Some(7));
+    assert_eq!(record.last_end, Some(10));
+    assert_eq!(record.last_worker.as_deref(), Some("worker-4"));
+    assert_eq!(record.last_finished_status, Some(JobStatus::Failed));
+    assert_eq!(record.memory_bytes, Some(512));
+    assert_eq!(record.cpu_seconds, Some(2.25));
+    assert!(store
+        .latest_run_sizes()
+        .await
+        .unwrap()
+        .contains(&("history".into(), 100)));
+    store.reconcile_stale_job_status().await.unwrap();
+    assert!(store
+        .job_status_list()
+        .await
+        .unwrap()
+        .contains(&("history".into(), JobStatus::Syncing)));
+    assert_eq!(store.reconcile_stale_job_status().await.unwrap(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

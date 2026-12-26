@@ -56,8 +56,7 @@ impl PgDb {
 
     pub async fn execute(&self, sql: &str, params: &[Param]) -> DbResult<usize> {
         let (sql, _) = rewrite_placeholders(sql);
-        let pg: Vec<PgParam> = params.iter().map(PgParam::from).collect();
-        let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = pg
+        let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
             .iter()
             .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync))
             .collect();
@@ -80,8 +79,7 @@ impl PgDb {
         params: &[Param],
     ) -> DbResult<Vec<Vec<(String, DbValue)>>> {
         let (sql, _) = rewrite_placeholders(sql);
-        let pg: Vec<PgParam> = params.iter().map(PgParam::from).collect();
-        let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = pg
+        let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
             .iter()
             .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync))
             .collect();
@@ -159,44 +157,24 @@ fn rewrite_placeholders(sql: &str) -> (String, usize) {
     (out, n)
 }
 
-/// A single bound parameter for tokio-postgres.
-#[derive(Debug)]
-enum PgParam {
-    Int(i64),
-    Real(f64),
-    Text(String),
-    Null,
-}
-
-impl From<&Param> for PgParam {
-    fn from(p: &Param) -> Self {
-        match p {
-            Param::Int(i) => PgParam::Int(*i),
-            Param::Real(f) => PgParam::Real(*f),
-            Param::Text(s) => PgParam::Text(s.clone()),
-            Param::Null => PgParam::Null,
-        }
-    }
-}
-
-impl tokio_postgres::types::ToSql for PgParam {
+impl tokio_postgres::types::ToSql for Param {
     fn to_sql(
         &self,
         ty: &tokio_postgres::types::Type,
         out: &mut bytes::BytesMut,
     ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
         match self {
-            PgParam::Int(i) => match *ty {
+            Param::Int(i) => match *ty {
                 tokio_postgres::types::Type::INT2 => i16::try_from(*i)?.to_sql(ty, out),
                 tokio_postgres::types::Type::INT4 => i32::try_from(*i)?.to_sql(ty, out),
                 _ => i.to_sql(ty, out),
             },
-            PgParam::Real(f) if *ty == tokio_postgres::types::Type::FLOAT4 => {
+            Param::Real(f) if *ty == tokio_postgres::types::Type::FLOAT4 => {
                 (*f as f32).to_sql(ty, out)
             }
-            PgParam::Real(f) => f.to_sql(ty, out),
-            PgParam::Text(s) => s.to_sql(ty, out),
-            PgParam::Null => Ok(tokio_postgres::types::IsNull::Yes),
+            Param::Real(f) => f.to_sql(ty, out),
+            Param::Text(s) => s.to_sql(ty, out),
+            Param::Null => Ok(tokio_postgres::types::IsNull::Yes),
         }
     }
 

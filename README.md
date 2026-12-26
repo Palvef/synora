@@ -31,11 +31,11 @@ to TUNA and to the authors and maintainers of these projects.
   `[24]`; exit 23 fails unless explicitly enabled), two-stage-rsync (tunasync two-pass: a fast stage-1 subset by
   profile, then the full sync), script (`SYNORA_*` env, `SYNORA_SIZE=` size reporting; workers always run these in `synora-scripts`), docker (`docker run`, storage mounted at /data,
   optional in-container command), git (`clone --mirror` + `remote update --prune`, same `synora-scripts` image on workers),
-  and HTTP directory mirroring (tsumugu-style: downloaded-file 404/410 responses complete with warnings; other transfer/listing errors fail the run,
-  local symlinks left alone, listing-marked symlinks mirrored as local links,
-  configurable download concurrency, 30 s connect / 120 s idle-read timeout,
-  unlimited run
-  time unless a timeout is set with 1m/1h/1d units).
+  and HTTP directory mirroring. HTTP 404/410 for ordinary files produces warnings.
+  Missing repository metadata, failed directory reads and listings over 64 MiB
+  fail the run and prevent deletion. Downloads stream to disk independently of
+  the listing limit. Local symlinks are preserved. Connect and idle-read timeouts
+  are 30 s and 120 s respectively. Set a job timeout with 1m/1h/1d units.
 
   Git mirrors allow 6 hours for bootstrap and 1 hour for incremental fetches;
   override with `git -C <mirror> config synora.syncTimeout 12h`.
@@ -47,8 +47,10 @@ to TUNA and to the authors and maintainers of these projects.
 
 - **Single machine or distributed**: `synora start` runs standalone (SQLite);
   `synora-manager` + N × `synora-worker` form a pull-model cluster (workers
-  register, heartbeat every 15 s, claim assigned runs). PostgreSQL optional.
-- **Crash safety**: every run has a 60 s lease; lease expiry → LOST →
+  register, heartbeat approximately every 2 s with free slots or 15 s when full,
+  and claim assigned runs). PostgreSQL optional.
+- **Crash safety**: every assignment has a 300 s lease. Workers stop local
+  execution after 240 s without a successful heartbeat. Lease expiry → LOST →
   a scheduled-dispatch hold (default `on_worker_lost = "fail"`; retry is opt-in). Claims issue fencing tokens and workers
   cancel on lease loss. Shared-storage/container takeover also needs infrastructure
   fencing; see the [configuration reference](docs/config-reference.md) before enabling automatic recovery.
@@ -259,7 +261,7 @@ client), `netroute` (proxy probing/serving), `manager`, `worker`, `cli`,
 Repository cleanup and package filtering:
 
 - HTTP `delete = true` removes files and empty directories absent from a complete upstream listing. Failed or incomplete listings and failed transfers suppress cleanup. `exclude` accepts path globs and protects matching local content; changing an exclusion does not itself purge existing files.
-- APT/YUM helpers exclude debug symbols and test packages by default (`dbg`, `debug`, `dbgsym`, `debuginfo`, `debugsource`, `test`, `tests`, `testing`, `testsuite` as package-name segments). Runtime and development packages remain included. `SYNC_EXCLUDE_PACKAGES` adds package-name globs. APT retains upstream signed indexes; explicitly excluded packages are intentionally unavailable. YUM regenerates metadata for the filtered package set.
+- Package defaults live in `synora-scripts/repository-defaults.toml`. The generated rsync rules exclude `dbg/`, `debug/` and Debian `*-dbg_*.deb` files. APT skips Debian packages ending in `-dbg` and retains upstream signed indexes, which can still reference those packages. RPM names such as `php-dbg` remain eligible. `SYNC_EXCLUDE_PACKAGES` adds explicit package-name globs.
 - Rsync jobs can share `synora-scripts/helpers/package-filters.rules` via `--filter "merge /path/to/package-filters.rules"`. Its receiver rules remove existing excluded packages without deleting unrelated protected files. The ftpsync image applies the same package patterns.
 - APT only removes retired suites after both upstream Release and InRelease return 404/410; metadata/network failures stop cleanup. Component Release files no longer disable package garbage collection. MongoDB recovery prunes obsolete RPMs only after complete object discovery and successful downloads.
 

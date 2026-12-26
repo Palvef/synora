@@ -516,32 +516,24 @@ async fn heartbeat(
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut valid_runs = std::collections::HashSet::new();
-    let mut valid_jobs = std::collections::HashSet::new();
+    let mut valid_runs = HashMap::new();
     for lease in body.active_runs.iter().take(256) {
-        if state
+        if let Some(job) = state
             .engine
             .store
-            .renew_run_lease(&lease.run_id, &worker_id, &lease.lease_token)
+            .renew_run_lease_job(&lease.run_id, &worker_id, &lease.lease_token)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         {
-            if let Some(run) = state
-                .engine
-                .store
-                .get_run(&lease.run_id)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            {
-                valid_jobs.insert(run.job_id);
-                valid_runs.insert(lease.run_id.clone());
-            }
+            valid_runs.insert(lease.run_id.as_str(), (lease.lease_token.as_str(), job));
         }
     }
+    let valid_jobs: std::collections::HashSet<_> =
+        valid_runs.values().map(|(_, job)| job.as_str()).collect();
     let invalid_runs = body
         .active_runs
         .iter()
-        .filter(|r| !valid_runs.contains(&r.run_id))
+        .filter(|r| !valid_runs.contains_key(r.run_id.as_str()))
         .map(|r| r.run_id.clone())
         .collect();
     // Resource samples are a snapshot, not historical gauges. Clear the
@@ -557,7 +549,7 @@ async fn heartbeat(
         &worker_id,
     );
     for sample in &body.resources {
-        if !valid_jobs.contains(&sample.job) {
+        if !valid_jobs.contains(sample.job.as_str()) {
             continue;
         }
         if let Some(mem) = sample.memory_bytes {
@@ -595,27 +587,19 @@ async fn heartbeat(
     // Persist bounded live log tails only for runs actually owned by this
     // worker. Completion later upserts the final tail into the same row.
     for sample in body.logs.iter().take(32) {
-        if !valid_runs.contains(&sample.run_id) || sample.content.len() > 512 * 1024 {
-            continue;
-        }
-        let Ok(Some(run)) = state.engine.store.get_run(&sample.run_id).await else {
+        let Some((token, job)) = valid_runs.get(sample.run_id.as_str()) else {
             continue;
         };
-        if run.worker_id.as_deref() != Some(worker_id.as_str()) || run.job_id != sample.job {
+        if *job != sample.job || sample.content.len() > 512 * 1024 {
             continue;
         }
-        if let Some(lease) = body.active_runs.iter().find(|r| r.run_id == sample.run_id) {
-            let _ = state
-                .engine
-                .store
-                .insert_log_fenced(
-                    &sample.run_id,
-                    &worker_id,
-                    &lease.lease_token,
-                    &sample.job,
-                    &sample.content,
-                )
-                .await;
+        if let Err(error) = state
+            .engine
+            .store
+            .insert_log_fenced(&sample.run_id, &worker_id, token, job, &sample.content)
+            .await
+        {
+            tracing::warn!(run = %sample.run_id, %error, "could not persist live log");
         }
     }
     // Unfenced repository inventory must not overwrite completion sizes.
@@ -1623,18 +1607,14 @@ pub async fn serve(
             let config = if let Some(ca) = &tls.client_ca {
                 // mTLS: build the server config manually so the client
                 // certificate verifier can be attached.
-                let cert_pem = std::fs::read(cert).map_err(|e| e.to_string())?;
-                let key_pem = std::fs::read(key).map_err(|e| e.to_string())?;
-                let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-                    rustls_pemfile::certs(&mut cert_pem.as_slice())
-                        .collect::<Result<_, _>>()
-                        .map_err(|e| e.to_string())?;
-                let key_der = rustls_pemfile::private_key(&mut key_pem.as_slice())
+                use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+                let certs = CertificateDer::pem_file_iter(cert)
                     .map_err(|e| e.to_string())?
-                    .ok_or("no private key found in key file")?;
-                let ca_pem = std::fs::read(ca).map_err(|e| e.to_string())?;
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                let key_der = PrivateKeyDer::from_pem_file(key).map_err(|e| e.to_string())?;
                 let mut roots = rustls::RootCertStore::empty();
-                for cert in rustls_pemfile::certs(&mut ca_pem.as_slice()) {
+                for cert in CertificateDer::pem_file_iter(ca).map_err(|e| e.to_string())? {
                     let cert = cert.map_err(|e| e.to_string())?;
                     roots.add(cert).map_err(|e| e.to_string())?;
                 }

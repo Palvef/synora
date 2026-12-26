@@ -166,6 +166,9 @@ fn extract_href(tag: &str) -> Option<String> {
 }
 
 fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
     s.replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -174,7 +177,10 @@ fn decode_entities(s: &str) -> String {
 }
 
 fn strip_html(s: &str) -> String {
-    let mut out = String::new();
+    if !s.contains(['<', '>']) {
+        return decode_entities(s.trim());
+    }
+    let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
     for c in s.chars() {
         match c {
@@ -197,9 +203,11 @@ fn strip_html(s: &str) -> String {
 /// `1.5M`, `-`). Fancyindex puts both in nearby table cells, so the same
 /// scan works for either format.
 fn scan_trailing(trailing: &str) -> (Option<u64>, Option<PrimitiveDateTime>) {
-    let window: String = trailing.chars().take(400).collect();
-    let text = strip_html(&window);
-    let text = text.replace('\n', " ");
+    // Missing columns must not inherit a size or timestamp from the next
+    // anchor. Limit the search itself even on malformed, very long rows.
+    let window = &trailing[..trailing.floor_char_boundary(400)];
+    let row = window.split_once("<a ").map_or(window, |(row, _)| row);
+    let text = strip_html(row);
     let modified = find_date(&text);
     let size = find_size(&text);
     (size, modified)
@@ -213,14 +221,14 @@ fn find_date(text: &str) -> Option<PrimitiveDateTime> {
     ];
     let b = text.as_bytes();
     // "dd-Mon-yyyy hh:mm" is 17 bytes.
-    for i in 0..b.len().saturating_sub(17) {
-        let w = &b[i..i + 17];
-        if w[2] != b'-' || w[6] != b'-' || w[11] != b' ' {
+    for w in b.windows(17) {
+        if w[2] != b'-' || w[6] != b'-' || !w[11].is_ascii_whitespace() || w[14] != b':' {
             continue;
         }
         let day = two_digits(w[0], w[1])?;
-        let mon = &text[i + 3..i + 6].to_ascii_lowercase();
-        let m = MONTHS.iter().position(|m| *m == mon)?;
+        let m = MONTHS
+            .iter()
+            .position(|m| m.as_bytes().eq_ignore_ascii_case(&w[3..6]))?;
         let year = two_digits(w[7], w[8])? as i32 * 100 + two_digits(w[9], w[10])? as i32;
         let hour = two_digits(w[12], w[13])?;
         let minute = two_digits(w[15], w[16])?;
@@ -277,6 +285,18 @@ mod tests {
 <a href="README.html">README.html</a>                                    16-Aug-2026 10:00                3204
 </pre><hr></body>
 </html>"#;
+
+    #[test]
+    fn metadata_stops_at_the_next_link_and_accepts_a_final_date() {
+        let html = br#"<pre><a href="first">first</a>
+<a href="second">second</a>  17-Dec-2026 14:37  42
+<a href="third">third</a>  16-Aug-2026 10:00</pre>"#;
+        let entries = NginxParser::parse(html);
+        assert_eq!((entries[0].size, entries[0].modified), (None, None));
+        assert_eq!(entries[1].size, Some(42));
+        assert_eq!(entries[2].modified.unwrap().day(), 16);
+        assert_eq!(entries[2].size, None);
+    }
 
     #[test]
     fn autoindex_basic() {

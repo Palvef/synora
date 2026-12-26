@@ -157,7 +157,7 @@ journalctl -u synora-manager -f        # 看服务日志
 tail -f /var/log/synora/<job>/current.log   # 看某镜像同步日志
 ```
 
-`systemctl stop/restart synora-worker` 会先把 worker 标记为 `DRAINING`，不再领取新任务，并持续发送心跳，直到所有在途同步自然结束后才退出。systemd unit 使用 `KillMode=mixed` 和 `TimeoutStopSec=infinity`，因此服务层不设置统一的强停时间，也不会把 `SIGTERM` 传播给 rsync 等子进程。需要限制某个任务的最长执行时间时，在该 Job 的配置文件中显式设置 `timeout = "2h"`；Manager 会随任务将这个可选值下发给 Worker，未配置时不启用超时。超时任务记为 `Failed`，只有显式执行 `synora stop <job>`（或 TUI 中的取消操作）才会记为 `Cancelled`。
+`systemctl stop/restart synora-worker` 会让在线 Worker 进入 `STOPPING`，停止领取新任务并持续发送心跳，直到在途同步结束。重启后重新注册即可接单。人工设置的 `DRAINING` 或 `MAINTENANCE` 状态在重新注册后保留。systemd 单元使用 `KillMode=mixed` 和 `TimeoutStopSec=infinity`，不会把 `SIGTERM` 传播给 rsync 等子进程。可在任务配置中设置 `timeout = "2h"`，超时任务记为 `Failed`。
 
 滚动升级时，可以先执行 `synora worker retire <worker>`，再用 `deploy/graceful-restart-worker.py` 观察该 worker。脚本只会在状态为 `DRAINING` 且 `jobs_running=0` 时重启服务，不会向同步任务发送取消信号：
 
@@ -223,9 +223,9 @@ storage = "/datas/debian-security"   # = mountpoint + 镜像目录名
 
 ## 8. 监控
 
-- Prometheus 抓取 `<manager>:<port>/metrics`——**该端点免认证**，只应暴露在
-  内网（listen 默认 127.0.0.1；若配 0.0.0.0 请用防火墙限制来源）；
-  指标名见 README。
+- Prometheus 抓取 `<manager>:<port>/metrics` 时默认需要有 `metrics.read` 权限的
+  Bearer 令牌。仅在已限制来源的可信网络中考虑设置 `metrics_auth = false`。
+  配置和备份文件含凭据，应限制为服务账户可读。
 - Grafana 导入 `deploy/grafana-synora.json`（uid synora-mirror）：
   「所有任务状态」表（状态/是否成功/失败/重试/耗时/传输量/仓库大小/
   下次运行/上次同步）+ 带宽曲线 + Worker 状态与负载 + CPU/内存。
@@ -239,7 +239,9 @@ storage = "/datas/debian-security"   # = mountpoint + 镜像目录名
 
 ### 监控与终端刷新（0.2.4）
 
-`synora-mirror` 仪表盘每 5 秒刷新；Worker 心跳和 Prometheus 采集仍为 15 秒。
+`synora-mirror` 仪表盘每 5 秒刷新。Worker 有空闲执行槽时约每 2 秒发送心跳，满载时间隔约 15 秒。
+心跳只上传有变化的日志尾部，同一轮最多 32 份、正文合计 1 MiB。未变化的日志每 120 秒补发一次。
+任务结束时会独立上传最终日志尾部。面板数据还受 Prometheus 抓取间隔影响。
 当前 CPU、内存、带宽只属于有效运行，完成后不再用历史峰值填充。“本轮耗时”
 和“上次耗时”分别展示；已完成后立即出现新一轮同步是正常调度，并不代表完成状态未清除。
 Worker 执行占用包含尚未退出的取消中任务。

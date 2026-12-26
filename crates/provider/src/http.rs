@@ -33,10 +33,10 @@ impl HttpProvider {
             })
             .map(|(_, v)| v.clone());
         let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        if let Some(usage) = ctx.usage.clone() {
+        let _sampler = ctx.usage.clone().map(|usage| {
             let counter = bytes.clone();
             let cancel = ctx.cancel.clone();
-            tokio::spawn(async move {
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                 let mut last: Option<u64> = None;
                 let mut last_tick = std::time::Instant::now();
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -60,8 +60,8 @@ impl HttpProvider {
                         }
                     }
                 }
-            });
-        }
+            }))
+        });
         let fetcher = httpfetch::Fetcher::with_proxy(proxy.as_deref())
             .map_err(|e| ProviderError::Other(e.to_string()))?
             .with_threads(self.threads.unwrap_or(httpfetch::DEFAULT_THREADS as u32) as usize)

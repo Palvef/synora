@@ -20,11 +20,11 @@ Synora 是一个用 Rust 编写的**镜像同步引擎**：统一管理「什么
 
 - **不漂移调度**：cron / 每日 / 每周 / 间隔 / 启动 / 手动；间隔从固定锚点计算，
   重启不漂移；任务级时区（DST 正确）；离线错过调度点按 misfire 策略处理
-- **Manager + N Worker**：worker 拉取模型（心跳即领任务，NAT 友好）；
-  租约 + 收割器保证**任务永不永久卡死**（LOST → 按 `on_worker_lost` 重派）
+- **Manager + N Worker** 采用拉取模型。任务租约为 300 秒，Worker 连续 240 秒未成功续租会停止本地执行。
+  租约过期后任务标记为 `LOST`，默认等待人工恢复。设置 `on_worker_lost = "retry"` 可自动重派。
 - **六种同步方式**：rsync（参数与 tunasync 一致）、two-stage-rsync（tunasync 两遍同步：
   stage1 子集先发布 + stage2 全量）、script / git（worker 上始终在 `synora-scripts` 容器里跑，`SYNORA_*` 环境变量）、
-  docker、git / script（worker 上默认跑在 `synora-scripts` 容器里）、HTTP 目录镜像（tsumugu 式）
+  docker 和 HTTP 目录镜像。单份 HTTP 目录索引上限为 64 MiB，超过限制将判定失败并停止本轮清理。
 - **删除/缩小保护**：`max_delete_files` / `max_delete_ratio` / `max_size_drop_ratio`
   同步前后校验，异常直接判失败
 - **存储**：普通目录 / ZFS（dataset 创建参数由配置指定）/ Btrfs；快照 + 保留策略
@@ -78,7 +78,7 @@ WARP、添加代理、TUI 键位、命令对照、systemd 部署、与 tunasync 
 
 ## 指标（Prometheus）
 
-`synora_job_status`（0-11 状态映射）、`synora_job_runs_total`、
+`synora_job_status`（0–12，12 表示完成但有告警）、`synora_job_runs_total`、
 `synora_job_failures_total`、`synora_job_retries_total`、
 `synora_job_bytes_transferred_total`、`synora_job_duration_seconds`、
 `synora_job_memory_bytes`、`synora_job_cpu_seconds`、
@@ -110,13 +110,12 @@ viewer，权限键 `jobs.read` / `jobs.write` / `runs.manage` / `workers.read` /
 | GET | `/jobs/{name}/history` / `/jobs/{name}/logs?tail=` | 历史 / 日志 |
 | GET | `/workers` / `/proxies` | worker / 代理（延迟+出口 IP） |
 | POST | `/reload` | 热重载 |
-| GET | `/metrics`（免认证） | Prometheus 指标 |
+| GET | `/metrics` | Prometheus 指标，默认要求 `metrics.read` |
 
-**免认证端点**——`/metrics`、`/healthz` 与两个状态 JSON
-（`synora_json_path` / `tunasync_json_path`，路径可配，空串=关闭）按设计不
-要求 token，供 Prometheus 抓取和 mirror-web 前端直接读取。它们只暴露聚合
-指标与镜像状态，不含任务定义与运行日志；若需要更严格的边界，保持监听在
-回环地址或用防火墙限制来源。
+`/healthz` 和两个状态 JSON 默认允许匿名访问。可将 `synora_json_path` 或
+`tunasync_json_path` 设为空字符串来关闭相应的状态接口。Prometheus 默认需携带
+有 `metrics.read` 权限的 Bearer 令牌。仅在已限制抓取来源的可信网络中考虑
+设置 `[api]` 下的 `metrics_auth = false`。
 
 ## 构建与开发
 

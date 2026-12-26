@@ -7,7 +7,6 @@
 use crate::engine::{unix_now, Engine, LOCAL_WORKER};
 use crate::logs::{walk_size, RunLogger};
 use provider::{build_provider, ProviderError, SyncContext, SyncResult};
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -474,7 +473,9 @@ async fn run_once_inner(
     // Live resource sampler for every provider. Docker jobs use a bounded
     // `docker stats` call; everything else uses the cgroup scope, then
     // /proc so HTTP / in-process work still reports CPU and memory.
-    if let Some(usage) = ctx.usage.clone() {
+    // Ordinary completion doesn't cancel the caller's token. Tie the sampler
+    // to this future so it also stops on success, failure and dropped futures.
+    let _sampler = ctx.usage.clone().map(|usage| {
         let cancel = cancel.clone();
         let uses_container = matches!(job.provider, synora_core::ProviderConfig::Docker { .. })
             || (ctx
@@ -490,7 +491,7 @@ async fn run_once_inner(
         let cname = format!("synora-job-{}", job.name);
         let cg_path = cgroup_scope.as_ref().map(|c| c.path().clone());
         let proc0 = read_proc_stat();
-        tokio::spawn(async move {
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             let mut peak = 0u64;
             let mut last_cpu = 0.0f64;
             let mut last_io: Option<u64> = None;
@@ -534,16 +535,20 @@ async fn run_once_inner(
                             continue;
                         }
                         let pgid = usage.lock().unwrap_or_else(|e| e.into_inner()).child_pgid;
-                        // Network only: never fold in cgroup/block disk IO.
-                        let io_bytes = pgid.and_then(proc_group_net_bytes);
-                        if let Some(bytes) = io_bytes {
+                        let group = if let Some(pgid) = pgid {
+                            tokio::task::spawn_blocking(move || proc_group_sample(pgid)).await.ok().flatten()
+                        } else {
+                            None
+                        };
+                        if let Some(bytes) = group.map(|g| g.net) {
                             if let Some(bps) = network_bps(last_io, bytes, dt) {
                                 usage.lock().unwrap_or_else(|e| e.into_inner()).record_bandwidth(bps);
                             }
                             last_io = Some(bytes);
                         }
-                        let sample = pgid
-                            .and_then(proc_group_usage)
+                        let sample = group
+                            .filter(|g| g.rss != 0 || g.cpu != 0.0)
+                            .map(|g| (g.rss.max(1), g.cpu))
                             .or_else(|| {
                             cg_path.as_ref().and_then(|path| {
                             let mem = std::fs::read_to_string(path.join("memory.current")).ok()?;
@@ -578,8 +583,8 @@ async fn run_once_inner(
                     }
                 }
             }
-        });
-    }
+        }))
+    });
 
     run_hooks(&job.hooks.before_sync, &ctx, logger.as_mut(), None).await;
 
@@ -840,105 +845,104 @@ struct ProcAgg {
     net: u64,
 }
 
+struct ProcEntry {
+    pid: u32,
+    pgid: u32,
+    rss: u64,
+    cpu: f64,
+}
+
+impl ProcEntry {
+    fn parse(pid: u32, stat: &str) -> Option<Self> {
+        // comm may contain spaces and parentheses. Linux fields after comm
+        // start at state (3); consume only pgrp, utime, stime and rss.
+        let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+        let pgid = fields.nth(2)?.parse().ok()?; // field 5
+        let utime: f64 = fields.nth(8)?.parse().ok()?; // field 14
+        let stime: f64 = fields.next()?.parse().ok()?;
+        let pages: u64 = fields.nth(8)?.parse().ok()?; // field 24
+        Some(Self {
+            pid,
+            pgid,
+            rss: pages.saturating_mul(proc_page_size()),
+            cpu: (utime + stime) / proc_clk_tck(),
+        })
+    }
+}
+
 struct ProcSnapshot {
     at: Instant,
-    by_pgid: HashMap<u32, ProcAgg>,
+    processes: Vec<ProcEntry>,
 }
 
-static PROC_SNAP: Mutex<Option<Arc<ProcSnapshot>>> = Mutex::new(None);
-
-fn cached_proc_snapshot() -> Arc<ProcSnapshot> {
-    let mut slot = PROC_SNAP.lock().unwrap_or_else(|e| e.into_inner());
-    let stale = slot
-        .as_ref()
-        .map(|s| s.at.elapsed() >= Duration::from_millis(1500))
-        .unwrap_or(true);
-    if stale {
-        *slot = Some(Arc::new(collect_proc_snapshot()));
-    }
-    Arc::clone(slot.as_ref().unwrap())
-}
-
-fn collect_proc_snapshot() -> ProcSnapshot {
-    let page = proc_page_size();
-    let tick = proc_clk_tck();
-    let mut by_pgid: HashMap<u32, ProcAgg> = HashMap::new();
-    if let Ok(dir) = std::fs::read_dir("/proc") {
-        for ent in dir.flatten() {
-            let name = ent.file_name();
-            let pid = match name.to_str().and_then(|s| s.parse::<u32>().ok()) {
-                Some(p) => p,
-                None => continue,
-            };
-            let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let rest = match stat.rsplit_once(')') {
-                Some((_, r)) => r,
-                None => continue,
-            };
-            let fields: Vec<&str> = rest.split_whitespace().collect();
-            let pgrp: u32 = match fields.get(2).and_then(|s| s.parse().ok()) {
-                Some(v) => v,
-                None => continue,
-            };
-            let utime: f64 = fields.get(11).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            let stime: f64 = fields.get(12).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            let rss_pages: u64 = fields.get(21).and_then(|s| s.parse().ok()).unwrap_or(0);
-            let mut net = 0u64;
-            if let Ok(io) = std::fs::read_to_string(format!("/proc/{pid}/io")) {
-                let mut rchar = 0u64;
-                let mut wchar = 0u64;
-                let mut read_bytes = 0u64;
-                let mut write_bytes = 0u64;
-                for line in io.lines() {
-                    if let Some(v) = line.strip_prefix("rchar:") {
-                        rchar = v.trim().parse().unwrap_or(0);
-                    } else if let Some(v) = line.strip_prefix("wchar:") {
-                        wchar = v.trim().parse().unwrap_or(0);
-                    } else if let Some(v) = line.strip_prefix("read_bytes:") {
-                        read_bytes = v.trim().parse().unwrap_or(0);
-                    } else if let Some(v) = line.strip_prefix("write_bytes:") {
-                        write_bytes = v.trim().parse().unwrap_or(0);
-                    }
+impl ProcSnapshot {
+    fn collect() -> Self {
+        let mut processes = Vec::new();
+        if let Ok(dir) = std::fs::read_dir("/proc") {
+            for ent in dir.flatten() {
+                let Some(pid) = ent.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                    continue;
+                };
+                if let Some(process) = ProcEntry::parse(pid, &stat) {
+                    processes.push(process);
                 }
-                // syscall chars minus storage IO ≈ socket traffic.
-                net = rchar
-                    .saturating_sub(read_bytes)
-                    .saturating_add(wchar.saturating_sub(write_bytes));
-            }
-            let rss = rss_pages.saturating_mul(page);
-            let cpu = (utime + stime) / tick;
-            let entry = by_pgid.entry(pgrp).or_default();
-            entry.rss = entry.rss.saturating_add(rss);
-            entry.cpu += cpu;
-            entry.net = entry.net.saturating_add(net);
-            if pid != pgrp {
-                let leader = by_pgid.entry(pid).or_default();
-                leader.rss = leader.rss.saturating_add(rss);
-                leader.cpu += cpu;
-                leader.net = leader.net.saturating_add(net);
             }
         }
+        Self {
+            at: Instant::now(),
+            processes,
+        }
     }
-    ProcSnapshot {
-        at: Instant::now(),
-        by_pgid,
+
+    fn group(&self, pgid: u32, mut io: impl FnMut(u32) -> u64) -> Option<ProcAgg> {
+        let mut total = None;
+        for p in &self.processes {
+            if p.pgid == pgid || p.pid == pgid {
+                let group = total.get_or_insert_with(ProcAgg::default);
+                group.rss = group.rss.saturating_add(p.rss);
+                group.cpu += p.cpu;
+                group.net = group.net.saturating_add(io(p.pid));
+            }
+        }
+        total
     }
 }
 
-fn proc_group_net_bytes(pgid: u32) -> Option<u64> {
-    cached_proc_snapshot().by_pgid.get(&pgid).map(|e| e.net)
+// Share the expensive process enumeration, but only open I/O counters for
+// processes in a live provider's group. Never hold the cache mutex for I/O
+// on individual group members.
+fn proc_group_sample(pgid: u32) -> Option<ProcAgg> {
+    static PROC_SNAP: Mutex<Option<Arc<ProcSnapshot>>> = Mutex::new(None);
+    let snapshot = {
+        let mut slot = PROC_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some(s) if s.at.elapsed() < Duration::from_millis(1500) => Arc::clone(s),
+            _ => {
+                let current = Arc::new(ProcSnapshot::collect());
+                *slot = Some(Arc::clone(&current));
+                current
+            }
+        }
+    };
+    snapshot.group(pgid, proc_io_bytes)
 }
 
-fn proc_group_usage(pgid: u32) -> Option<(u64, f64)> {
-    let snap = cached_proc_snapshot();
-    let e = snap.by_pgid.get(&pgid)?;
-    if e.rss == 0 && e.cpu == 0.0 {
-        return None;
-    }
-    Some((e.rss.max(1), e.cpu))
+fn proc_io_bytes(pid: u32) -> u64 {
+    let Ok(io) = std::fs::read_to_string(format!("/proc/{pid}/io")) else {
+        return 0;
+    };
+    let field = |name: &str| -> u64 {
+        io.lines()
+            .find_map(|line| line.strip_prefix(name)?.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    // Syscall characters minus storage I/O approximate socket traffic.
+    field("rchar:")
+        .saturating_sub(field("read_bytes:"))
+        .saturating_add(field("wchar:").saturating_sub(field("write_bytes:")))
 }
 
 fn read_proc_stat() -> Option<(u64, f64)> {
@@ -1419,4 +1423,35 @@ fn run_verify(job: &JobSpec, result: &SyncResult) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod proc_tests {
+    use super::*;
+
+    #[test]
+    fn process_usage_only_reads_io_of_the_selected_group() {
+        let stat = "10 (child ) with spaces) R 1 10 0 0 0 0 0 0 0 0 100 200 0 0 0 0 0 0 0 0 42 0";
+        let leader = ProcEntry::parse(10, stat).unwrap();
+        let child = ProcEntry::parse(11, stat).unwrap();
+        let unrelated = ProcEntry::parse(12, &stat.replace("R 1 10", "R 1 12")).unwrap();
+        let snap = ProcSnapshot {
+            at: Instant::now(),
+            processes: vec![leader, child, unrelated],
+        };
+        let mut read = Vec::new();
+        let sample = snap
+            .group(10, |pid| {
+                read.push(pid);
+                3
+            })
+            .unwrap();
+        assert_eq!(read, [10, 11]);
+        assert_eq!(sample.rss, 84 * proc_page_size());
+        assert_eq!(sample.cpu, 600.0 / proc_clk_tck());
+        assert_eq!(sample.net, 6);
+        assert_eq!(snap.group(11, |_| 1).unwrap().rss, 42 * proc_page_size());
+        assert!(snap.group(13, |_| panic!("unexpected I/O")).is_none());
+        assert!(ProcEntry::parse(10, "10 (gone) Z").is_none());
+    }
 }

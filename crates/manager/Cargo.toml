@@ -22,7 +22,6 @@ time.workspace = true
 axum.workspace = true
 axum-server.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
 clap.workspace = true
 netroute.workspace = true
 

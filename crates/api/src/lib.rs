@@ -86,12 +86,10 @@ pub struct HeartbeatRequest {
     /// gauges while a run is still in flight.
     #[serde(default)]
     pub resources: Vec<JobResourceSample>,
-    /// Worker-local repository sizes (ZFS used / provider hint). Manager
-    /// matches these onto jobs so Grafana can show docker/git/script sizes.
-    #[serde(default)]
+    /// Legacy inventory. Only a fenced completion can update stored sizes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repository_sizes: Vec<RepoSizeSample>,
-    /// Job names this worker is actually executing right now. Manager
-    /// only refreshes those run leases.
+    /// Job names are informational. Lease renewal uses active_runs.
     #[serde(default)]
     pub active_jobs: Vec<String>,
     /// Bounded tails of active run logs. This lets the manager/TUI show

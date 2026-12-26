@@ -85,6 +85,63 @@ async fn wait_terminal(
 }
 
 #[tokio::test]
+async fn finished_runs_release_resource_samplers_without_cancelling_the_caller() {
+    let dir = temp_dir("sampler");
+    write(&dir, "synora.toml", &config_text(&dir));
+    write(
+        &dir,
+        "jobs/sample.toml",
+        &format!(
+            r#"[[jobs]]
+name = "script"
+schedule = "manual"
+provider = "script"
+command = "true"
+storage = "{}/repo/script"
+
+[[jobs]]
+name = "http"
+schedule = "manual"
+provider = "http"
+parser = "nginx"
+upstream = "invalid-url"
+storage = "{}/repo/http"
+"#,
+            dir.display(),
+            dir.display()
+        ),
+    );
+    let engine = engine_for(&dir).await;
+    for name in ["script", "http"] {
+        let usage = provider::UsageSink::default();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let outcome = engine::executor::run_once(
+            &engine.job(name).unwrap(),
+            name,
+            "test",
+            cancel.clone(),
+            &dir.join("logs"),
+            None,
+            None,
+            None,
+            Some(usage.clone()),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(outcome.result.is_ok(), name == "script");
+        assert!(!cancel.is_cancelled());
+        tokio::task::yield_now().await;
+        assert_eq!(
+            Arc::strong_count(&usage),
+            1,
+            "{name} sampler is still alive"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn startup_script_job_runs_success_and_records_size() {
     let dir = temp_dir("smoke");
     let repo = dir.join("repo/smoke");

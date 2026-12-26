@@ -44,23 +44,6 @@ pub struct RunRow {
     pub message: Option<String>,
 }
 
-fn job_run_stats_entry(
-    map: &mut std::collections::HashMap<String, JobRunStats>,
-    job_id: String,
-) -> &mut JobRunStats {
-    map.entry(job_id.clone()).or_insert_with(|| JobRunStats {
-        job_id,
-        last_start: None,
-        last_end: None,
-        last_success: None,
-        last_finished_status: None,
-        last_worker: None,
-        duration_secs: None,
-        memory_bytes: None,
-        cpu_seconds: None,
-    })
-}
-
 pub struct Store {
     db: Db,
 }
@@ -381,12 +364,40 @@ impl Store {
     }
 
     pub async fn renew_run_lease(&self, id: &str, worker: &str, token: &str) -> DbResult<bool> {
+        Ok(self.renew_run_lease_job(id, worker, token).await?.is_some())
+    }
+
+    /// The assignment and job name come from the same fenced update.
+    pub async fn renew_run_lease_job(
+        &self,
+        id: &str,
+        worker: &str,
+        token: &str,
+    ) -> DbResult<Option<String>> {
         if token.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let now = unix_now();
-        Ok(self.db.execute("UPDATE job_runs SET lease_expires_at = ? WHERE id = ? AND worker_id = ? AND lease_token = ? AND lease_expires_at > ? AND status IN ('STARTING','SYNCING','RUNNING','CANCELLING')",
-            &[(now + RUN_LEASE_SECS).into(), id.into(), worker.into(), token.into(), now.into()]).await? > 0)
+        let rows = self
+            .db
+            .query(
+                "UPDATE job_runs SET lease_expires_at = ?
+             WHERE id = ? AND worker_id = ? AND lease_token = ? AND lease_expires_at > ?
+               AND status IN ('STARTING','SYNCING','RUNNING','CANCELLING')
+             RETURNING job_id",
+                &[
+                    (now + RUN_LEASE_SECS).into(),
+                    id.into(),
+                    worker.into(),
+                    token.into(),
+                    now.into(),
+                ],
+            )
+            .await?;
+        Ok(rows
+            .first()
+            .and_then(|r| cell(r, "job_id")?.as_str())
+            .map(str::to_owned))
     }
 
     pub async fn expire_run(&self, id: &str, now: i64) -> DbResult<bool> {
@@ -1145,15 +1156,12 @@ impl Store {
         let rows = self
             .db
             .query(
-                "SELECT job_id, size_after FROM (
-                     SELECT job_id, size_after,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY job_id
-                                ORDER BY COALESCE(finished_at, created_at) DESC
-                            ) AS rn
-                     FROM job_runs
-                     WHERE size_after IS NOT NULL
-                 ) WHERE rn = 1",
+                "SELECT j.name AS job_id,
+                    (SELECT size_after FROM job_runs
+                     WHERE job_id = j.name AND size_after IS NOT NULL
+                     ORDER BY COALESCE(finished_at, created_at) DESC, created_at DESC, id DESC
+                     LIMIT 1) AS size_after
+                 FROM jobs j",
                 &[],
             )
             .await?;
@@ -1242,7 +1250,34 @@ impl Store {
         job: &str,
         content: &str,
     ) -> DbResult<()> {
-        self.db.execute("INSERT INTO job_logs (run_id,job_id,log_path,created_at,content) SELECT id,job_id,'',?,? FROM job_runs WHERE id = ? AND worker_id = ? AND lease_token = ? AND lease_expires_at > ? AND status IN ('STARTING','SYNCING','RUNNING','CANCELLING') ON CONFLICT(run_id) DO UPDATE SET content = excluded.content WHERE EXISTS (SELECT 1 FROM job_runs WHERE id = ? AND worker_id = ? AND lease_token = ? AND lease_expires_at > ? AND job_id = ? AND status IN ('STARTING','SYNCING','RUNNING','CANCELLING'))", &[unix_now().into(), content.into(), run_id.into(), worker.into(), token.into(), unix_now().into(), run_id.into(), worker.into(), token.into(), unix_now().into(), job.into()]).await?;
+        let now = unix_now();
+        self.db
+            .execute(
+                "INSERT INTO job_logs (run_id,job_id,log_path,created_at,content)
+             SELECT id,job_id,'',?,? FROM job_runs
+             WHERE id = ? AND worker_id = ? AND lease_token = ? AND lease_expires_at > ?
+               AND job_id = ? AND status IN ('STARTING','SYNCING','RUNNING','CANCELLING')
+             ON CONFLICT(run_id) DO UPDATE SET content = excluded.content
+             WHERE job_logs.content IS DISTINCT FROM excluded.content AND EXISTS (
+                 SELECT 1 FROM job_runs WHERE id = ? AND worker_id = ? AND lease_token = ?
+                 AND lease_expires_at > ? AND job_id = ?
+                 AND status IN ('STARTING','SYNCING','RUNNING','CANCELLING'))",
+                &[
+                    now.into(),
+                    content.into(),
+                    run_id.into(),
+                    worker.into(),
+                    token.into(),
+                    now.into(),
+                    job.into(),
+                    run_id.into(),
+                    worker.into(),
+                    token.into(),
+                    now.into(),
+                    job.into(),
+                ],
+            )
+            .await?;
         Ok(())
     }
 
@@ -1252,7 +1287,7 @@ impl Store {
             .db
             .query(
                 "SELECT content FROM job_logs WHERE job_id = ?
-                 ORDER BY created_at DESC LIMIT 1",
+                 ORDER BY created_at DESC, run_id DESC LIMIT 1",
                 &[job_name.into()],
             )
             .await?;
@@ -1264,121 +1299,50 @@ impl Store {
 
     /// Latest finished run per job: timestamps + last resource sample.
     pub async fn latest_run_stats(&self) -> DbResult<Vec<JobRunStats>> {
-        let mut out: std::collections::HashMap<String, JobRunStats> =
-            std::collections::HashMap::new();
-
-        let rows = self
-            .db
-            .query(
-                "SELECT job_id, started_at, finished_at, duration_secs, status,
-                        memory_bytes, cpu_seconds FROM (
-                     SELECT job_id, started_at, finished_at, duration_secs, status,
-                            memory_bytes, cpu_seconds,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY job_id
-                                ORDER BY COALESCE(finished_at, created_at) DESC
-                            ) AS rn
-                     FROM job_runs
-                     WHERE finished_at IS NOT NULL
-                 ) WHERE rn = 1",
-                &[],
-            )
-            .await?;
-        for r in &rows {
-            let Some(job_id) = cell(r, "job_id").and_then(|v| v.as_str()).map(String::from) else {
-                continue;
-            };
-            let cpu = cell(r, "cpu_seconds").and_then(|v| match v {
-                crate::sqlite::DbValue::Int(i) => Some(*i as f64),
-                crate::sqlite::DbValue::Text(s) => s.parse().ok(),
-                _ => None,
-            });
-            let stats = job_run_stats_entry(&mut out, job_id);
-            stats.last_finished_status = cell(r, "status")
-                .and_then(|v| v.as_str())
-                .map(JobStatus::from_db);
-            stats.last_start = cell(r, "started_at").and_then(|v| v.as_i64());
-            stats.last_end = cell(r, "finished_at").and_then(|v| v.as_i64());
-            stats.duration_secs = cell(r, "duration_secs").and_then(|v| v.as_i64());
-            stats.memory_bytes = cell(r, "memory_bytes").and_then(|v| v.as_i64());
-            stats.cpu_seconds = cpu;
-        }
-
-        let success_rows = self
-            .db
-            .query(
-                "SELECT job_id, finished_at FROM (
-                     SELECT job_id, finished_at,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY job_id
-                                ORDER BY finished_at DESC
-                            ) AS rn
-                     FROM job_runs
-                     WHERE status IN ('SUCCESS', 'SUCCESS_WITH_WARNINGS') AND finished_at IS NOT NULL
-                 ) WHERE rn = 1",
-                &[],
-            )
-            .await?;
-        for r in &success_rows {
-            if let (Some(job), Some(ts)) = (
-                cell(r, "job_id").and_then(|v| v.as_str()).map(String::from),
-                cell(r, "finished_at").and_then(|v| v.as_i64()),
-            ) {
-                job_run_stats_entry(&mut out, job).last_success = Some(ts);
-            }
-        }
-
-        let start_rows = self
-            .db
-            .query(
-                "SELECT job_id, started_at FROM (
-                     SELECT job_id, started_at,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY job_id
-                                ORDER BY started_at DESC
-                            ) AS rn
-                     FROM job_runs
-                     WHERE started_at IS NOT NULL
-                 ) WHERE rn = 1",
-                &[],
-            )
-            .await?;
-        for r in &start_rows {
-            if let (Some(job), Some(ts)) = (
-                cell(r, "job_id").and_then(|v| v.as_str()).map(String::from),
-                cell(r, "started_at").and_then(|v| v.as_i64()),
-            ) {
-                job_run_stats_entry(&mut out, job).last_start = Some(ts);
-            }
-        }
-
-        let worker_rows = self
-            .db
-            .query(
-                "SELECT job_id, worker_id FROM (
-                     SELECT job_id, worker_id,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY job_id
-                                ORDER BY created_at DESC
-                            ) AS rn
-                     FROM job_runs
-                     WHERE worker_id IS NOT NULL
-                 ) WHERE rn = 1",
-                &[],
-            )
-            .await?;
-        for r in &worker_rows {
-            if let (Some(job), Some(worker)) = (
-                cell(r, "job_id").and_then(|v| v.as_str()).map(String::from),
-                cell(r, "worker_id")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-            ) {
-                job_run_stats_entry(&mut out, job).last_worker = Some(worker);
-            }
-        }
-
-        Ok(out.into_values().collect())
+        // Each subquery seeks to a single index entry. The latest start may
+        // already belong to the next run while the resource values do not.
+        let rows = self.db.query(
+            "SELECT j.name AS job_id, f.finished_at, f.duration_secs, f.status,
+                    f.memory_bytes, f.cpu_seconds,
+                    (SELECT finished_at FROM job_runs WHERE job_id = j.name
+                     AND status IN ('SUCCESS','SUCCESS_WITH_WARNINGS') AND finished_at IS NOT NULL
+                     ORDER BY finished_at DESC LIMIT 1) AS last_success,
+                    (SELECT started_at FROM job_runs WHERE job_id = j.name AND started_at IS NOT NULL
+                     ORDER BY started_at DESC LIMIT 1) AS last_start,
+                    (SELECT worker_id FROM job_runs WHERE job_id = j.name AND worker_id IS NOT NULL
+                     ORDER BY created_at DESC, id DESC LIMIT 1) AS last_worker
+             FROM jobs j LEFT JOIN job_runs f ON f.id = (
+                 SELECT id FROM job_runs WHERE job_id = j.name AND finished_at IS NOT NULL
+                 ORDER BY finished_at DESC, created_at DESC, id DESC LIMIT 1
+             )",
+            &[],
+        ).await?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| {
+                let last_start = cell(r, "last_start")?.as_i64();
+                let last_end = cell(r, "finished_at")?.as_i64();
+                let last_worker = cell(r, "last_worker")?.as_str().map(str::to_owned);
+                if last_start.is_none() && last_end.is_none() && last_worker.is_none() {
+                    return None;
+                }
+                Some(JobRunStats {
+                    job_id: cell(r, "job_id")?.as_str()?.to_owned(),
+                    last_start,
+                    last_end,
+                    last_worker,
+                    last_success: cell(r, "last_success")?.as_i64(),
+                    last_finished_status: cell(r, "status")?.as_str().map(JobStatus::from_db),
+                    duration_secs: cell(r, "duration_secs")?.as_i64(),
+                    memory_bytes: cell(r, "memory_bytes")?.as_i64(),
+                    cpu_seconds: match cell(r, "cpu_seconds")? {
+                        DbValue::Int(i) => Some(*i as f64),
+                        DbValue::Text(s) => s.parse().ok(),
+                        DbValue::Null => None,
+                    },
+                })
+            })
+            .collect())
     }
 
     pub async fn set_run_resources(
@@ -1475,7 +1439,8 @@ impl Store {
     pub async fn reconcile_stale_job_status(&self) -> DbResult<usize> {
         self.db
             .execute(
-                "UPDATE jobs SET status = COALESCE(
+                "UPDATE jobs SET status = projected.new_status
+                 FROM (SELECT jobs.name, jobs.status AS old_status, COALESCE(
                      (SELECT 'RUNNING' FROM job_runs jr
                        WHERE jr.job_id = jobs.name AND jr.status = 'RUNNING' LIMIT 1),
                      (SELECT 'SYNCING' FROM job_runs jr
@@ -1488,10 +1453,12 @@ impl Store {
                        WHERE jr.job_id = jobs.name AND jr.status = 'RETRYING' LIMIT 1),
                      (SELECT jr.status FROM job_runs jr
                        WHERE jr.job_id = jobs.name
-                       ORDER BY COALESCE(jr.finished_at, jr.created_at) DESC, jr.created_at DESC
+                       ORDER BY COALESCE(jr.finished_at, jr.created_at) DESC, jr.created_at DESC, jr.id DESC
                        LIMIT 1),
                      status
-                 )",
+                 ) AS new_status FROM jobs) AS projected
+                 WHERE jobs.name = projected.name AND jobs.status = projected.old_status
+                   AND jobs.status <> projected.new_status",
                 &[],
             )
             .await

@@ -19,6 +19,10 @@ use tokio_util::sync::CancellationToken;
 // Large upstreams such as download.postgresql.org exceed 200k entries. Keep
 // a defensive ceiling, but high enough to finish a real distribution tree.
 const MAX_ENTRIES: usize = 1_000_000;
+// Cap each directory index before parsing, including chunked responses. Package
+// payloads are streamed to disk independently and do not have this limit.
+const MAX_LISTING_BYTES: usize = 64 * 1024 * 1024;
+const METADATA_BATCH: usize = 256;
 /// Hard cap on recursion depth even when the caller asks for more.
 const MAX_DEPTH: u32 = 16;
 /// Default max concurrent downloads during [`Fetcher::execute`]; override
@@ -379,8 +383,8 @@ impl Fetcher {
                 } else {
                     format!("{}/repomd.xml", work.rel.trim_end_matches('/'))
                 };
-                remote.insert(rel.clone());
                 plan.manifests.push((storage.join(&rel), body));
+                remote.insert(rel.into_boxed_str());
                 append_log(
                     log_file,
                     &format!(
@@ -391,8 +395,11 @@ impl Fetcher {
                 );
                 entries
             } else {
-                parser.parse(&body)
+                let entries = parser.parse(&body);
+                drop(body);
+                entries
             };
+            let mut files = Vec::new();
             for entry in entries {
                 if seen >= MAX_ENTRIES {
                     tracing::warn!("index entry cap ({MAX_ENTRIES}) reached at {}", work.url);
@@ -419,14 +426,14 @@ impl Fetcher {
                 } else {
                     format!("{}/{}", work.rel, entry.path)
                 };
-                let rel_key = rel.trim_end_matches('/').to_string();
-                if is_excluded(&rel_key, &self.excludes) {
+                let rel_key = rel.trim_end_matches('/');
+                if is_excluded(rel_key, &self.excludes) {
                     continue;
                 }
                 seen += 1;
                 // Some upstream index builders repeat anchors for the same file.
                 // Scheduling both races on the shared .partial destination.
-                if !remote.insert(rel_key.clone()) {
+                if !remote.insert(Box::from(rel_key)) {
                     continue;
                 }
                 match entry.kind {
@@ -437,7 +444,7 @@ impl Fetcher {
                         }
                         pending.push_back(DirectoryWork {
                             url: join_slash(&work.url, &entry.path),
-                            rel: rel_key,
+                            rel: rel_key.to_owned(),
                             depth: work.depth - 1,
                             root: false,
                         });
@@ -447,9 +454,10 @@ impl Fetcher {
                             Some(size) => plan.size_sum += size,
                             None => plan.size_unknown = true,
                         }
-                        let dest = storage.join(&rel);
-                        if !local_matches(&dest, &entry).await {
-                            plan.downloads.push((join(&work.url, &entry.path), dest));
+                        files.push((entry, storage.join(rel)));
+                        if files.len() == METADATA_BATCH {
+                            plan_files(&mut plan, &work.url, std::mem::take(&mut files), cancel)
+                                .await?;
                         }
                     }
                     parser::EntryKind::Symlink => {
@@ -457,9 +465,12 @@ impl Fetcher {
                             Some(target) if is_safe_rel(target) => target.to_string(),
                             _ => entry.path.trim_end_matches('/').to_string(),
                         };
-                        plan.symlinks.push((storage.join(&rel_key), target));
+                        plan.symlinks.push((storage.join(rel_key), target));
                     }
                 }
+            }
+            if !files.is_empty() {
+                plan_files(&mut plan, &work.url, files, cancel).await?;
             }
 
             if entry_cap_reached {
@@ -572,10 +583,10 @@ impl Fetcher {
             let counter = transfer_counter.clone();
             set.spawn(async move {
                 let started = std::time::Instant::now();
-                download_one(&client, &url, &dest, &cancel, Some(counter.as_ref()))
-                    .await
-                    .map(|bytes| (bytes, url.clone(), dest.clone(), started.elapsed()))
-                    .map_err(|error| (error, url, dest, started.elapsed()))
+                match download_one(&client, &url, &dest, &cancel, Some(counter.as_ref())).await {
+                    Ok(bytes) => Ok((bytes, url, dest, started.elapsed())),
+                    Err(error) => Err((error, url, dest, started.elapsed())),
+                }
             });
         };
         for _ in 0..self.threads {
@@ -894,6 +905,25 @@ fn rpm_manifest_entries(body: &[u8]) -> Result<Vec<parser::Entry>, FetchError> {
     Ok(entries)
 }
 
+async fn read_listing(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, FetchError> {
+    let too_large = || FetchError::Http(format!("directory listing exceeds {limit} bytes"));
+    let len = response.content_length().unwrap_or_default();
+    if len > limit as u64 {
+        return Err(too_large());
+    }
+    let mut body = Vec::with_capacity((len as usize).min(1024 * 1024));
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 async fn get_listing(
     client: &reqwest::Client,
     url: &str,
@@ -909,12 +939,12 @@ async fn get_listing(
             Ok(resp) => match resp.error_for_status() {
                 Ok(ok) => {
                     let body = tokio::select! {
-                        result = ok.bytes() => result,
+                        result = read_listing(ok, MAX_LISTING_BYTES) => result,
                         _ = cancel.cancelled() => return Err(FetchError::Cancelled),
                     };
                     match body {
-                        Ok(body) => return Ok(body.to_vec()),
-                        Err(e) => last = e.into(),
+                        Ok(body) => return Ok(body),
+                        Err(e) => last = e,
                     }
                 }
                 Err(e) => last = e.into(),
@@ -950,13 +980,39 @@ fn listing_error_transient(err: &FetchError) -> bool {
         || s.contains("524")
 }
 
+// One blocking-pool handoff per batch instead of one per inode. Return only
+// changed paths, keeping the original ordering even across batch boundaries.
+async fn plan_files(
+    plan: &mut Plan,
+    base: &str,
+    files: Vec<(parser::Entry, PathBuf)>,
+    cancel: &CancellationToken,
+) -> Result<(), FetchError> {
+    let check = tokio::task::spawn_blocking(move || {
+        files
+            .into_iter()
+            .filter(|(entry, dest)| !local_matches(dest, entry))
+            .collect::<Vec<_>>()
+    });
+    let changed = tokio::select! {
+        result = check => result.map_err(|e| FetchError::Io(format!("local metadata check failed: {e}")))?,
+        _ = cancel.cancelled() => return Err(FetchError::Cancelled),
+    };
+    plan.downloads.extend(
+        changed
+            .into_iter()
+            .map(|(entry, dest)| (join(base, &entry.path), dest)),
+    );
+    Ok(())
+}
+
 /// Compare a remote file against local state: same size → unchanged (the
 /// documented lazy default); otherwise, when the parser provided `modified`
 /// and the local mtime matches it, treat as unchanged too. A local symlink
 /// counts as "in place" (tsumugu: symlinks are ignored during
 /// syncing) — never downloaded into, never replaced.
-async fn local_matches(dest: &Path, entry: &parser::Entry) -> bool {
-    let Ok(meta) = tokio::fs::symlink_metadata(dest).await else {
+fn local_matches(dest: &Path, entry: &parser::Entry) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dest) else {
         return false;
     };
     if !meta.file_type().is_file() {
@@ -988,7 +1044,7 @@ async fn local_matches(dest: &Path, entry: &parser::Entry) -> bool {
 /// never recurses through one.
 async fn local_extras(
     storage: &Path,
-    remote: &HashSet<String>,
+    remote: &HashSet<Box<str>>,
     excludes: &[ExcludePattern],
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), FetchError> {
     let mut deletes = Vec::new();
@@ -1375,6 +1431,84 @@ mod tests {
                 assert!(!storage.join("repodata/stale.xml").exists());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn listing_limit_handles_chunked_and_known_lengths_without_truncation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (body, limit, valid) in [
+            ("Content-Length: 5\r\n\r\nabcde", 5, true),
+            ("Content-Length: 5\r\n\r\nabcde", 4, false),
+            (
+                "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n",
+                4,
+                false,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                sock.readable().await.unwrap();
+                let mut buf = [0; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                sock.write_all(format!("HTTP/1.1 200 OK\r\n{body}").as_bytes())
+                    .await
+                    .unwrap();
+            });
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(url)
+                .send()
+                .await
+                .unwrap();
+            let result = read_listing(response, limit).await;
+            if valid {
+                assert_eq!(result.unwrap(), b"abcde");
+            } else {
+                assert!(
+                    matches!(result, Err(FetchError::Http(reason)) if reason.contains("exceeds"))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn planning_across_file_batches_preserves_order_and_ignores_duplicates() {
+        let mut mirror = TestMirror::new(&[]);
+        let storage = unique_dir();
+        let mut entries = String::new();
+        let mut expected = Vec::new();
+        for n in (0..530).chain([0, 257, 529]) {
+            let file = format!("p{n:04}.deb");
+            entries.push_str(&format!(
+                "<a href=\"{file}\">{file}</a> 16-Aug-2026 10:00 5\n"
+            ));
+            if n % 2 == 0 {
+                std::fs::write(storage.join(file), "bytes").unwrap();
+            } else if expected.len() < 265 {
+                expected.push(storage.join(file));
+            }
+        }
+        mirror.raw.insert("".into(), entries);
+        let base = spawn_server(mirror);
+        let plan = Fetcher::new()
+            .unwrap()
+            .plan(&base, "nginx", &storage, true, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(plan.total_size_hint, Some(530 * 5));
+        assert!(plan.deletes.is_empty());
+        assert_eq!(
+            plan.downloads
+                .into_iter()
+                .map(|(_, dest)| dest)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        std::fs::remove_dir_all(storage).unwrap();
     }
 
     #[tokio::test]

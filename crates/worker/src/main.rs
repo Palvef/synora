@@ -3,10 +3,13 @@
 //! with the same provider machinery as the standalone engine, reports back.
 //! Pull model: no inbound listener (NAT-friendly).
 
-use api::{Client, CompleteRequest, HeartbeatRequest, JobLogSample, RegisterRequest};
+mod logs;
+
+use api::{Client, CompleteRequest, HeartbeatRequest, RegisterRequest};
 use clap::Parser;
 use config::{CliOverrides, ConfigLoader};
 use engine::run_once;
+use logs::{tail_run_log, LiveLogs};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -245,31 +248,33 @@ async fn main() -> Result<(), String> {
             }
         });
     }
+    let mut live_logs = LiveLogs::default();
     loop {
-        // Poll fast while under the concurrency cap so a worker can fill
-        // all slots (production: 30) instead of claiming one every 15s.
-        let jobs_running = running.lock().await.len() as u32;
-        if shutdown.load(Ordering::SeqCst) && jobs_running == 0 {
-            if let Err(e) = client.unregister(&worker_id).await {
-                tracing::warn!("unregister failed: {e}");
-            } else {
-                tracing::info!("unregistered cleanly");
-            }
-            break;
-        }
-        let (resources, active_jobs, logs) = {
+        // Take one consistent snapshot and release the run lock before any I/O.
+        let mut request = {
             let guard = running.lock().await;
-            let active_jobs: Vec<String> = guard.values().map(|r| r.job.clone()).collect();
-            let mut out = Vec::new();
-            let mut logs = Vec::new();
+            let mut request = HeartbeatRequest {
+                active_runs: Vec::with_capacity(guard.len()),
+                status: if guard.is_empty() { "idle" } else { "running" }.into(),
+                jobs_running: guard.len() as u32,
+                resources: Vec::with_capacity(guard.len()),
+                repository_sizes: Vec::new(),
+                active_jobs: Vec::with_capacity(guard.len()),
+                logs: Vec::new(),
+            };
             for (run_id, r) in guard.iter() {
+                request.active_runs.push(api::RunLease {
+                    run_id: run_id.clone(),
+                    lease_token: r.lease_token.clone(),
+                });
+                request.active_jobs.push(r.job.clone());
                 let sample = *r.usage.lock().unwrap_or_else(|e| e.into_inner());
                 if sample.memory_bytes.is_some()
                     || sample.cpu_seconds.is_some()
                     || sample.cpu_percent.is_some()
                     || sample.bandwidth_bytes.is_some()
                 {
-                    out.push(api::JobResourceSample {
+                    request.resources.push(api::JobResourceSample {
                         job: r.job.clone(),
                         memory_bytes: sample.memory_bytes,
                         cpu_seconds: sample.cpu_seconds,
@@ -277,57 +282,49 @@ async fn main() -> Result<(), String> {
                         bandwidth_bytes: sample.bandwidth_bytes,
                     });
                 }
-                if let Some(content) = tail_run_log(
-                    &PathBuf::from(&worker_cfg.log_dir)
-                        .join(&r.job)
-                        .join("current.log"),
-                    200,
-                    256 * 1024,
-                ) {
-                    logs.push(JobLogSample {
-                        run_id: run_id.clone(),
-                        job: r.job.clone(),
-                        content,
-                    });
-                }
             }
-            (out, active_jobs, logs)
+            request
         };
+        if shutdown.load(Ordering::SeqCst) && request.jobs_running == 0 {
+            if let Err(e) = client.unregister(&worker_id).await {
+                tracing::warn!("unregister failed: {e}");
+            } else {
+                tracing::info!("unregistered cleanly");
+            }
+            break;
+        }
+        if request.active_runs.is_empty() {
+            live_logs = LiveLogs::default();
+        } else {
+            let dir = PathBuf::from(&worker_cfg.log_dir);
+            let runs = request.active_runs.clone();
+            let jobs = request.active_jobs.clone();
+            let mut pending = std::mem::take(&mut live_logs);
+            match tokio::task::spawn_blocking(move || {
+                let logs = pending.collect(&dir, &runs, &jobs);
+                (pending, logs)
+            })
+            .await
+            {
+                Ok((pending, logs)) => {
+                    live_logs = pending;
+                    request.logs = logs;
+                }
+                Err(error) => tracing::warn!(%error, "skipping live logs for this heartbeat"),
+            }
+        }
         let heartbeat_sent = std::time::Instant::now();
-        let heartbeat = client
-            .heartbeat(
-                &worker_id,
-                &HeartbeatRequest {
-                    active_runs: running
-                        .lock()
-                        .await
-                        .iter()
-                        .map(|(id, r)| api::RunLease {
-                            run_id: id.clone(),
-                            lease_token: r.lease_token.clone(),
-                        })
-                        .collect(),
-                    status: if jobs_running > 0 {
-                        "running".into()
-                    } else {
-                        "idle".into()
-                    },
-                    jobs_running,
-                    resources,
-                    repository_sizes: collect_repo_sizes(),
-                    active_jobs,
-                    logs,
-                },
-            )
-            .await;
-        let heartbeat = match heartbeat {
+        let heartbeat = match client.heartbeat(&worker_id, &request).await {
             Ok(h) => h,
             Err(e) => {
+                // A failed request must not suppress the next log upload.
+                live_logs = LiveLogs::default();
                 tracing::warn!("heartbeat failed: {e}");
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 continue;
             }
         };
+        drop(request);
 
         *lease_deadline.lock().unwrap_or_else(|e| e.into_inner()) =
             heartbeat_sent + std::time::Duration::from_secs(HEARTBEAT_SAFETY_SECS);
@@ -425,14 +422,18 @@ async fn main() -> Result<(), String> {
                             manager_url,
                         )
                         .await;
-                        let mut req = outcome_to_complete(
-                            &worker_id,
-                            a.attempt,
-                            &job,
-                            &outcome,
-                            &log_dir,
-                            run_storage.as_ref(),
-                        );
+                        // Filesystem sizing and the final log read may block on
+                        // storage. Keep the heartbeat and other providers runnable.
+                        let mut req = tokio::task::block_in_place(|| {
+                            outcome_to_complete(
+                                &worker_id,
+                                a.attempt,
+                                &job,
+                                &outcome,
+                                &log_dir,
+                                run_storage.as_ref(),
+                            )
+                        });
                         // A local safety-stop is not an operator cancellation.
                         // The manager may requeue only after run_once has
                         // stopped the provider and fenced this completion.
@@ -552,48 +553,6 @@ fn outcome_to_complete(
         memory_bytes: outcome.mem_peak,
         cpu_seconds: outcome.cpu_seconds,
     }
-}
-
-/// Read a bounded tail without loading a multi-gigabyte per-file transfer log.
-fn tail_run_log(path: &std::path::Path, max_lines: usize, max_bytes: u64) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
-    let want = size.min(max_bytes);
-    file.seek(SeekFrom::End(-(want as i64))).ok()?;
-    let mut bytes = Vec::with_capacity(want as usize);
-    file.read_to_end(&mut bytes).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines = text.lines().rev().take(max_lines).collect::<Vec<_>>();
-    lines.reverse();
-    Some(lines.join("\n"))
-}
-
-fn collect_repo_sizes() -> Vec<api::RepoSizeSample> {
-    let out = std::process::Command::new("zfs")
-        .args(["list", "-Hp", "-o", "used,mountpoint"])
-        .output();
-    let Ok(out) = out else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.split('\t');
-            let bytes = parts.next()?.parse::<u64>().ok()?;
-            let path = parts.next()?.trim();
-            if path.is_empty() || path == "/" {
-                return None;
-            }
-            Some(api::RepoSizeSample {
-                path: path.to_string(),
-                bytes,
-            })
-        })
-        .collect()
 }
 
 fn find_config(explicit: Option<PathBuf>) -> Result<PathBuf, String> {

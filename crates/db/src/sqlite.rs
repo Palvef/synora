@@ -123,6 +123,7 @@ impl SqliteDb {
             .map_err(|e| DbError::Sql(e.to_string()))?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|e| DbError::Sql(e.to_string()))?;
+        conn.set_prepared_statement_cache_capacity(64);
         Ok(SqliteDb {
             conn: tokio::sync::Mutex::new(conn),
         })
@@ -131,10 +132,11 @@ impl SqliteDb {
     /// Execute a statement (INSERT/UPDATE/DELETE/DDL), returning rows affected.
     pub async fn execute(&self, sql: &str, params: &[Param]) -> DbResult<usize> {
         let conn = self.conn.lock().await;
-        let mut stmt = conn.prepare(sql).map_err(|e| DbError::Sql(e.to_string()))?;
-        let values: Vec<rusqlite::types::Value> = params.iter().map(to_sql_value).collect();
+        let mut stmt = conn
+            .prepare_cached(sql)
+            .map_err(|e| DbError::Sql(e.to_string()))?;
         let n = stmt
-            .execute(rusqlite::params_from_iter(values.iter()))
+            .execute(rusqlite::params_from_iter(params))
             .map_err(|e| {
                 if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
                     DbError::Conflict
@@ -152,11 +154,12 @@ impl SqliteDb {
         params: &[Param],
     ) -> DbResult<Vec<Vec<(String, DbValue)>>> {
         let conn = self.conn.lock().await;
-        let mut stmt = conn.prepare(sql).map_err(|e| DbError::Sql(e.to_string()))?;
-        let values: Vec<rusqlite::types::Value> = params.iter().map(to_sql_value).collect();
-        let column_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let mut stmt = conn
+            .prepare_cached(sql)
+            .map_err(|e| DbError::Sql(e.to_string()))?;
+        let column_names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+            .query_map(rusqlite::params_from_iter(params), |row| {
                 let mut cells = Vec::with_capacity(column_names.len());
                 for (i, name) in column_names.iter().enumerate() {
                     let v: rusqlite::types::Value = row.get(i)?;
@@ -182,12 +185,14 @@ impl SqliteDb {
     }
 }
 
-fn to_sql_value(p: &Param) -> rusqlite::types::Value {
-    match p {
-        Param::Int(i) => rusqlite::types::Value::Integer(*i),
-        Param::Real(f) => rusqlite::types::Value::Real(*f),
-        Param::Text(s) => rusqlite::types::Value::Text(s.clone()),
-        Param::Null => rusqlite::types::Value::Null,
+impl rusqlite::ToSql for Param {
+    fn to_sql(&self, target: rusqlite::types::Assign<'_>) -> rusqlite::Result<()> {
+        match self {
+            Param::Int(i) => i.to_sql(target),
+            Param::Real(f) => f.to_sql(target),
+            Param::Text(s) => s.to_sql(target),
+            Param::Null => rusqlite::types::Null.to_sql(target),
+        }
     }
 }
 

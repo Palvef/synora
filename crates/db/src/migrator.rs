@@ -9,6 +9,7 @@ use std::path::Path;
 /// `migrations/` dir is an override for development; when it is missing —
 /// e.g. systemd services with CWD=/ — the embedded set runs instead.
 const EMBEDDED: &[(u64, &str)] = &[
+    (11, include_str!("../../../migrations/0011_job_history.sql")),
     (
         10,
         include_str!("../../../migrations/0010_worker_active_runs.sql"),
