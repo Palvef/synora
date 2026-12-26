@@ -95,12 +95,13 @@ Grafana 面板模板：`deploy/grafana-synora.json`（导入后选择 Prometheus
 ## REST API
 
 所有端点位于 `/api/v1`，`Authorization: Bearer <token>`；角色 admin / operator /
-viewer，权限键 `jobs.read` / `jobs.write` / `runs.manage` / `workers.read` /
+viewer，权限键 `jobs.read` / `jobs.spec.read` / `jobs.write` / `runs.manage` / `workers.read` /
 `workers.write` / `logs.read`。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | POST | `/workers/register` | worker 注册（可带 `name`） |
+| GET | `/jobs/{name}/spec` | 读取含环境变量和命令的完整配置，需要 `jobs.spec.read`，默认仅 admin 可用 |
 | POST | `/workers/{id}/heartbeat` | 心跳 + 续租 + 领任务 |
 | POST | `/runs/{id}/claim` | 原子认领（`?worker=`） |
 | POST | `/runs/{id}/complete` | 回写结果 |

@@ -22,6 +22,7 @@ pub const PERMS: &[&str] = &[
     "jobs.storage.write",
     "proxies.write",
     "jobs.read",
+    "jobs.spec.read",
     "jobs.write",
     "runs.manage",
     "workers.read",
@@ -98,8 +99,7 @@ pub async fn require_auth(
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let cfg = state.engine.cfg.api.clone();
-    let user = authenticate(&cfg, req.headers())?;
+    let user = authenticate(&state.engine.cfg.api, req.headers())?;
     let mut req = req;
     req.extensions_mut().insert(user);
     Ok(next.run(req).await)
@@ -121,12 +121,14 @@ mod permission_tests {
     fn operator_cannot_reload_executable_configuration() {
         for permission in [
             "config.reload",
+            "jobs.spec.read",
             "jobs.hooks.write",
             "jobs.provider.write",
             "jobs.storage.write",
             "proxies.write",
         ] {
             assert!(!role_defaults("operator").contains(&permission));
+            assert!(!role_defaults("viewer").contains(&permission));
             assert!(role_defaults("admin").contains(&permission));
         }
     }

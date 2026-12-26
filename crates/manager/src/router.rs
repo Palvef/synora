@@ -242,15 +242,17 @@ fn json_u64(v: &serde_json::Value) -> Option<u64> {
         .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
 }
 
-/// Strip userinfo from a URL (rsync/git upstreams embed credentials).
-fn strip_userinfo(u: &str) -> String {
-    match u.split_once("://") {
-        Some((scheme, rest)) => match rest.find('@') {
-            Some(at) if rest[..at].contains(':') => format!("{scheme}://{}", &rest[at + 1..]),
-            _ => u.to_string(),
-        },
-        None => u.to_string(),
-    }
+/// Status consumers do not need credentials, signed queries or fragments.
+fn upstream_summary(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host}{path}")
 }
 
 /// Shared status collection for both JSON shapes.
@@ -323,8 +325,8 @@ async fn status_entries(state: &AppState) -> Vec<serde_json::Value> {
                 .or_else(|| stats.and_then(|s| s.last_worker.clone())),
             "upstream": job
                 .as_ref()
-                .and_then(|j| j.upstream.clone())
-                .map(|u| strip_userinfo(&u)),
+                .and_then(|j| j.upstream.as_deref())
+                .map(upstream_summary),
             "size_bytes": size,
             "size_human": size.map(synora_core::human_size),
             "last_started": last_started,
@@ -1215,7 +1217,10 @@ async fn list_jobs(
                 })
                 .unwrap_or("")
                 .to_string(),
-            upstream: job.as_ref().and_then(|j| j.upstream.clone()),
+            upstream: job
+                .as_ref()
+                .and_then(|j| j.upstream.as_deref())
+                .map(upstream_summary),
             storage_path: job
                 .as_ref()
                 .map(|j| j.storage.display().to_string())
@@ -1324,7 +1329,7 @@ async fn job_spec(
     axum::Extension(auth): axum::Extension<AuthUser>,
     Path(name): Path<String>,
 ) -> Result<axum::Json<JobSpec>, StatusCode> {
-    require(&auth, "jobs.read")?;
+    require(&auth, "jobs.spec.read")?;
     state
         .engine
         .job(&name)
@@ -1538,7 +1543,7 @@ async fn list_proxies(
                     config::ProxyKind::Command { .. } => "command",
                 },
                 "expose": p.expose,
-                "healthcheck": p.healthcheck,
+                "healthcheck": p.healthcheck.as_deref().map(upstream_summary),
                 "latency_ms": probe.latency_ms,
                 "egress_ip": probe.egress_ip,
                 "healthy": probe.healthy,
@@ -1712,6 +1717,23 @@ mod protocol_tests {
             .await
             .unwrap()
     }
+    #[test]
+    fn upstream_summaries_remove_credentials_but_keep_package_paths() {
+        for (source, display) in [
+            (
+                "https://token@mirror.test/repo/@scope?token=private#fragment",
+                "https://mirror.test/repo/@scope",
+            ),
+            (
+                "rsync://user:p@ss@mirror.test:873/repo",
+                "rsync://mirror.test:873/repo",
+            ),
+            ("https://[::1]:4443/@scope", "https://[::1]:4443/@scope"),
+            ("/data/@repo", "/data/@repo"),
+        ] {
+            assert_eq!(upstream_summary(source), display);
+        }
+    }
     #[tokio::test]
     async fn authenticated_metrics_and_fenced_worker_protocol() {
         let dir = std::env::temp_dir().join(format!("synora-api-{}", synora_core::RunId::new()));
@@ -1775,6 +1797,21 @@ retry = 0
             WorkerPicker::new(engine.clone()),
             Arc::new(RwLock::new(HashMap::new())),
         );
+        for (credential, expected) in [(&operator, StatusCode::FORBIDDEN), (&token, StatusCode::OK)]
+        {
+            assert_eq!(
+                request(
+                    &router,
+                    "GET",
+                    "/api/v1/jobs/test/spec",
+                    Some(credential),
+                    serde_json::Value::Null,
+                )
+                .await
+                .status(),
+                expected
+            );
+        }
 
         for name in [
             ".",

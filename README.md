@@ -188,7 +188,7 @@ scripts_image = "ghcr.io/palvef/synora-scripts:latest"  # git/script runtime (al
 ## REST API
 
 All endpoints under `/api/v1`, `Authorization: Bearer <token>`. Roles:
-admin / operator / viewer; permission keys: `jobs.read`, `jobs.write`,
+admin / operator / viewer; permission keys: `jobs.read`, `jobs.spec.read`, `jobs.write`,
 `runs.manage`, `workers.read`, `workers.write`, `logs.read`.
 
 | Method | Path | Permission | Purpose |
@@ -200,6 +200,7 @@ admin / operator / viewer; permission keys: `jobs.read`, `jobs.write`,
 | POST | `/workers/{id}/retire` (alias `/drain`) | workers.write | stop accepting new runs |
 | DELETE | `/workers/{id}` | workers.write | unregister (only when idle) |
 | GET | `/jobs` | jobs.read | jobs with status/next_run/size |
+| GET | `/jobs/{name}/spec` | jobs.spec.read | full job configuration including environment and commands (admin by default) |
 | POST | `/jobs/{name}/run` | jobs.write | trigger a run now |
 | POST | `/jobs/{name}/stop` | jobs.write | cancel (worker cancels on next heartbeat) |
 | GET | `/jobs/{name}/history` | jobs.read | run history |

@@ -49,7 +49,10 @@
 | `name` | `string` | token 名称（worker 默认用它当 worker id，可被 `[worker] name` 覆盖） |
 | `token` | `string` | Bearer token 值 |
 | `role` | `"admin"`/`"operator"`/`"viewer"` | 权限组 |
-| `permissions` | `string[]` | 附加权限键：`jobs.read`/`jobs.write`/`runs.manage`/`workers.read`/`workers.write`/`logs.read` |
+| `permissions` | `string[]` | 附加权限键包括 `jobs.read`、`jobs.spec.read`、`jobs.write`、`runs.manage`、`workers.read`、`workers.write`、`logs.read` |
+
+任务列表和运行历史只需 `jobs.read`。完整配置可能包含凭据，读取它需要
+`jobs.spec.read`，默认仅授予 admin。Worker 仍可在领取任务时收到所需配置。
 
 ## `[[jobs]]`（每个镜像一个，可多个）
 
