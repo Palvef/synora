@@ -1,8 +1,10 @@
 import importlib.util
+import json
 import lzma
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,6 +20,39 @@ def load(root):
     return mod
 
 class NixRetentionTests(unittest.TestCase):
+    def test_slow_path_does_not_hold_back_other_download_slots(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            release = root / 'releases/new'
+            release.mkdir(parents=True)
+            (root / '.nixos.update').symlink_to('releases/new')
+            (release / '.original-binary-cache-url').write_text('https://cache.example.test')
+            (release / 'store-paths.xz').write_bytes(lzma.compress(b'/nix/store/abc-package\n'))
+            mod = load(root)
+            mod.THREADS = 2
+            paths = [dict(path=f'/nix/store/{i}-test', url=f'nar/{i}') for i in range(25)]
+            process = subprocess.CompletedProcess([], 0, json.dumps(paths).encode(), b'')
+            last = threading.Event()
+            seen = []
+
+            def download(_url, dest):
+                if dest.name == '0':
+                    self.assertTrue(last.wait(2), 'second slot waited for the first batch')
+                if dest.name == '24':
+                    self.assertFalse((root / 'nixos').exists())
+                    last.set()
+                seen.append(dest.name)
+
+            with patch.object(mod, 'download', side_effect=download), patch.object(
+                mod.subprocess, 'run', return_value=process
+            ):
+                mod.update_channels(['nixos'])
+            self.assertFalse(mod.failure)
+            self.assertEqual((root / 'nixos').resolve(), release)
+            self.assertCountEqual(seen, ['nix-cache-info'] + [
+                name for i in range(25) for name in (str(i), f'{i}.narinfo')
+            ])
+
     def test_path_info_timeout_is_bounded_and_retains_published_channel(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

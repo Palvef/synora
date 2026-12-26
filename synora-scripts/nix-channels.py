@@ -11,6 +11,7 @@ import requests
 import subprocess
 import sys
 import shutil
+import threading
 import urllib3
 
 from pyquery import PyQuery as pq
@@ -429,17 +430,32 @@ def update_channels(channels):
                 except (requests.exceptions.ConnectionError, WrongSize):
                     return False
 
-            # Python's executor.map otherwise creates one Future per store path.
+            # Each slot takes the next path as soon as it finishes. One large
+            # NAR must not stall an entire batch or queue a Future per path.
+            pending = iter(enumerate(todo))
+            pending_lock = threading.Lock()
+            aborted = threading.Event()
+
+            def drain():
+                ok = True
+                while not aborted.is_set():
+                    with pending_lock:
+                        job = next(pending, None)
+                    if job is None:
+                        break
+                    try:
+                        if not try_mirror(*job):
+                            ok = False
+                    except Exception:
+                        aborted.set()
+                        raise
+                return ok
+
             with ThreadPoolExecutor(max_workers=THREADS) as executor:
-                window = THREADS * 8
-                for start in range(0, len(todo), window):
-                    results = executor.map(
-                        lambda job: try_mirror(*job),
-                        enumerate(todo[start:start + window], start)
-                    )
-                    for ok in results:
-                        if not ok:
-                            channel_failure = True
+                slots = [executor.submit(drain) for _ in range(min(THREADS, len(todo)))]
+                for slot in slots:
+                    if not slot.result():
+                        channel_failure = True
 
         if removed_path:
             atomic_write_file(chan_path_update / '.upstream-unavailable.json',
