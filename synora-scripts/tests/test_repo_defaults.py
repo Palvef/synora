@@ -26,6 +26,7 @@ class RepositoryDefaultsTests(unittest.TestCase):
             return Selection(protocol, 'https://repo.test' + path)
 
     def test_architecture_defaults_inherit_and_override(self):
+        self.assertEqual(self.select('tailscale').architectures, '@auto')
         self.assertEqual(self.select('elastic').architectures, 'amd64,i386')
         self.assertEqual(self.select('mysql', 'YUM').architectures, 'x86_64,aarch64')
         self.assertEqual(self.select('termux').architectures, 'aarch64,arm,i686,x86_64')

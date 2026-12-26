@@ -15,6 +15,52 @@ def module(name):
 
 class DiscoveryTests(unittest.TestCase):
     def tearDown(self): discovery.directories.cache_clear();discovery.release_fields.cache_clear()
+    def test_apt_reads_one_stanza_at_a_time_in_any_index_format(self):
+        import bz2
+        import gzip
+        import lzma
+        apt = module('apt-sync')
+        content = b'Package: one\nVersion: 1\n\nPackage: two\nVersion: 2'
+        with tempfile.TemporaryDirectory() as directory:
+            for suffix, compress in [('', bytes), ('.xz', lzma.compress),
+                                     ('.gz', gzip.compress), ('.bz2', bz2.compress)]:
+                path = Path(directory) / ('Packages' + suffix)
+                path.write_bytes(compress(content))
+                self.assertEqual(list(apt.package_records(path)), content.decode().split('\n\n'))
+
+    def test_apt_does_not_publish_incomplete_or_unsafe_index(self):
+        import hashlib
+        apt = module('apt-sync')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'repo'
+            dist = root / 'dists/stable'
+            dist.mkdir(parents=True)
+            (dist / 'Release').write_bytes(b'previous')
+            for filename in ['../other.deb', '/other.deb', 'pool/missing.deb']:
+                index = (f'Package: test\nFilename: {filename}\nSize: 4\nSHA256: ' + '0' * 64 + '\n').encode()
+                release = f'SHA256:\n {hashlib.sha256(index).hexdigest()} {len(index)} main/binary-amd64/Packages\n'.encode()
+                def fetch(url, path, **kwargs):
+                    if url.endswith('.deb'):
+                        return 1
+                    path.write_bytes(index if path.name == 'Packages' else release)
+                    return 0
+                with patch.object(apt, 'check_and_download', side_effect=fetch) as get:
+                    self.assertNotEqual(apt.apt_mirror('https://repo.test','stable','main','amd64',root,{}),0)
+                    if filename != 'pool/missing.deb':
+                        self.assertFalse(any(c.args[0].endswith('.deb') for c in get.call_args_list))
+                    self.assertEqual((dist / 'Release').read_bytes(), b'previous')
+
+    def test_yum_dry_run_does_not_create_a_cache(self):
+        yum = module('yum-sync')
+        matrix = [({'os_ver': '1', 'comp': 'main', 'arch': 'x86_64'}, 'https://repo.test')]
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            sys, 'argv', ['yum-sync', 'https://repo.test', '1', 'main', 'x86_64', 'test', folder, '--dry-run']
+        ), patch.object(yum, 'repository_matrix', return_value=matrix), patch.object(
+            yum.requests, 'get', return_value=Mock(status_code=200, content=b'<repomd/>')
+        ), patch.object(yum.tempfile, 'mkdtemp') as mkdtemp:
+            yum.main()
+            mkdtemp.assert_not_called()
+
     def test_selection_defaults_and_exclusion_precedence(self):
         from repo_selection import Selection
         with patch.dict('os.environ', {}, clear=True):

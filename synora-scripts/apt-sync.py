@@ -11,6 +11,7 @@ import re
 import shutil
 import sys
 import socket
+import stat
 import time
 import traceback
 from email.utils import parsedate_to_datetime
@@ -36,7 +37,9 @@ formatter = logging.Formatter(
     datefmt="%Y-%m-%dT%H:%M:%S",
 )
 handler.setFormatter(formatter)
-logger.addHandler(handler)
+if not logger.handlers:
+    logger.addHandler(handler)
+logger.propagate = False
 
 APT_SYNC_USER_AGENT = os.getenv("APT_SYNC_USER_AGENT", "APT-Mirror-Tool/1.0")
 requests.utils.default_user_agent = lambda: APT_SYNC_USER_AGENT
@@ -64,6 +67,8 @@ pattern_os_template = re.compile(r"@\{(.+)\}")
 pattern_package_name = re.compile(r"^Filename: (.+)$", re.MULTILINE)
 pattern_package_size = re.compile(r"^Size: (\d+)$", re.MULTILINE)
 pattern_package_sha256 = re.compile(r"^SHA256: (\w{64})$", re.MULTILINE)
+pattern_package = re.compile(r"^Package: (.+)$", re.MULTILINE)
+pattern_section = re.compile(r"^Section: (.+)$", re.MULTILINE)
 download_cache = dict()
 last_request_started = None
 
@@ -87,7 +92,7 @@ def check_and_download(url: str, dst_file: Path, caching=False) -> int:
                 with dst_file.open("wb") as f:
                     f.write(download_cache[url])
                 return 0
-            download_cache[url] = bytes()
+            cached = bytearray()
         if interval:
             now = time.monotonic()
             if last_request_started is not None:
@@ -114,7 +119,9 @@ def check_and_download(url: str, dst_file: Path, caching=False) -> int:
 
                     f.write(chunk)
                     if caching:
-                        download_cache[url] += chunk
+                        cached.extend(chunk)
+            if caching:
+                download_cache[url] = cached
             if remote_ts is not None:
                 os.utime(dst_file, (remote_ts, remote_ts))
         return 0
@@ -149,6 +156,25 @@ def move_files_in(src: Path, dst: Path):
             file.rename(dst / file.name)  # Overwrite files
     if empty:
         logger.info(f"{src} is empty")
+
+
+INDEX_OPENERS = {"": open, ".xz": lzma.open, ".gz": gzip.open, ".bz2": bz2.open}
+
+
+def package_records(path):
+    """Stream Debian control stanzas, including one without a final blank line."""
+    pending = ""
+    with INDEX_OPENERS[path.suffix](path, "rt", encoding="utf-8") as stream:
+        while chunk := stream.read(256 * 1024):
+            records = (pending + chunk).split("\n\n")
+            pending = records.pop()
+            yield from records
+        if pending:
+            yield pending.rstrip("\n")
+
+
+def safe_relative(name):
+    return name not in ("", ".") and not name.startswith("/") and ".." not in name.split("/")
 
 
 def apt_mirror(
@@ -195,7 +221,7 @@ def apt_mirror(
     arch_dir = arch if arch in ARCH_NO_PKGIDX else f"binary-{arch}"
     pkgidx_dir, pkgidx_tmp_dir = mkdir_with_dot_tmp(comp_dir / arch_dir)
     with open(release_file, "r") as fd:
-        pkgidx_content = None
+        package_index = None
         cnt_start = False
         listed_pkgidx = False
         for line in fd:
@@ -214,6 +240,9 @@ def apt_mirror(
                     if Path(filename).stem == "Packages":
                         listed_pkgidx = True
                     fn = Path(filename)
+                    if not safe_relative(filename):
+                        logger.error("Unsafe index path: %s", filename)
+                        return 1
                     if len(fn.parts) <= 3:
                         # Contents-amd64.gz
                         # main/Contents-amd64.gz
@@ -232,36 +261,25 @@ def apt_mirror(
                         deep_tmp_dir.mkdir(parents=True, exist_ok=True)
                         pkgidx_file = deep_tmp_dir / fn.name
                 else:
-                    logger.warning(f"Ignore the file {filename}")
+                    logger.debug("Ignoring index outside selection: %s", filename)
                     continue
                 pkglist_url = f"{base_url}/dists/{dist}/{filename}"
                 if check_and_download(pkglist_url, pkgidx_file) != 0:
                     logger.error(f"Failed to download: {pkglist_url}")
                     continue
 
-                with pkgidx_file.open("rb") as t:
-                    content = t.read()
-                if len(content) != int(filesize):
+                if pkgidx_file.stat().st_size != int(filesize):
                     logger.error(f"Invalid size of {pkgidx_file}, expected {filesize}, skipped")
                     pkgidx_file.unlink()
                     continue
-                if hashlib.sha256(content).hexdigest() != checksum:
+                with pkgidx_file.open("rb") as t:
+                    digest = hashlib.file_digest(t, "sha256").hexdigest()
+                if digest != checksum:
                     logger.error(f"Invalid checksum of {pkgidx_file}, expected {checksum}, skipped")
                     pkgidx_file.unlink()
                     continue
-                if pkgidx_content is None and pkgidx_file.stem == "Packages":
-                    logger.info(f"getting packages index content from {pkgidx_file.name}")
-                    suffix = pkgidx_file.suffix
-                    if suffix == ".xz":
-                        pkgidx_content = lzma.decompress(content).decode("utf-8")
-                    elif suffix == ".bz2":
-                        pkgidx_content = bz2.decompress(content).decode("utf-8")
-                    elif suffix == ".gz":
-                        pkgidx_content = gzip.decompress(content).decode("utf-8")
-                    elif suffix == "":
-                        pkgidx_content = content.decode("utf-8")
-                    else:
-                        logger.error("unsupported format")
+                if package_index is None and pkgidx_file.stem == "Packages" and pkgidx_file.suffix in INDEX_OPENERS:
+                    package_index = pkgidx_file
 
             # Currently only support SHA-256 checksum, because
             # "Clients may not use the MD5Sum and SHA1 fields for security purposes, and must require a SHA256 or a SHA512 field."
@@ -292,7 +310,7 @@ def apt_mirror(
         logger.info(f"Mirroring {base_url} {dist}, {repo}, {arch} done!")
         return 0
 
-    if pkgidx_content is None:
+    if package_index is None:
         if not listed_pkgidx:
             logger.warning(
                 f"upstream does not provide {dist}/{repo}/{arch}, skip"
@@ -310,7 +328,7 @@ def apt_mirror(
     err = 0
     deb_count = 0
     deb_size = 0
-    for pkg in pkgidx_content.split("\n\n"):
+    for pkg in package_records(package_index):
         if len(pkg) < 10:  # ignore blanks
             continue
         try:
@@ -322,9 +340,15 @@ def apt_mirror(
             traceback.print_exc()
             err = 1
             continue
-        package_name = re.search(r"^Package: (.+)$", pkg, re.MULTILINE)
-        section = re.search(r"^Section: (.+)$", pkg, re.MULTILINE)
-        if excluded_file(pkg_filename) or excluded(package_name.group(1) if package_name else Path(pkg_filename).name.split('_')[0], section.group(1) if section else ''):
+        if not safe_relative(pkg_filename):
+            logger.error("Unsafe package path: %s", pkg_filename)
+            return 1
+        if excluded_file(pkg_filename):
+            logger.info('Filtered debug/test package: %s', pkg_filename)
+            continue
+        package_name = pattern_package.search(pkg)
+        section = pattern_section.search(pkg)
+        if excluded(package_name.group(1) if package_name else Path(pkg_filename).name.split('_')[0], section.group(1) if section else ''):
             logger.info('Filtered debug/test package: %s', pkg_filename)
             continue
         deb_count += 1
@@ -336,15 +360,18 @@ def apt_mirror(
             dest_dir.mkdir(parents=True, exist_ok=True)
         if dest_filename.suffix in (".deb", ".udeb", ".ddeb"):
             deb_set[str(dest_filename.relative_to(dest_base_dir))] = pkg_size
-        if dest_filename.is_file() and dest_filename.stat().st_size == pkg_size:
-            logger.info(f"Skipping {pkg_filename}, size {pkg_size}")
+        try:
+            local = dest_filename.stat()
+        except FileNotFoundError:
+            local = None
+        if local and stat.S_ISREG(local.st_mode) and local.st_size == pkg_size:
+            logger.debug("Skipping %s, size %d", pkg_filename, pkg_size)
             continue
 
         pkg_url = f"{base_url}/{pkg_filename}"
         dest_tmp_filename = dest_filename.with_name("._syncing_." + dest_filename.name)
         for retry in range(MAX_RETRY):
             logger.info(f"downloading {pkg_url} to {dest_filename}")
-            # break # dry run
             if check_and_download(pkg_url, dest_tmp_filename) != 0:
                 continue
 
@@ -362,7 +389,7 @@ def apt_mirror(
             logger.error(f"Failed to download {dest_filename}")
             err = 1
 
-    if collect_tmp_dir() == 1:
+    if err or collect_tmp_dir() == 1:
         return 1
     logger.info(f"Mirroring {base_url} {dist}, {repo}, {arch} done!")
     logger.info(f"{deb_count} packages, {deb_size} bytes in total")

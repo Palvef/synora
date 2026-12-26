@@ -69,7 +69,8 @@ git_mirror_update() {
 	local ret=0 duration
 	duration=$(git_mirror_timeout "$repo_dir") || return $?
 	echo "Git fetch timeout: $duration (INT, then KILL after 30s)"
-	git_mirror_transfer "$duration" remote update --prune || ret=$?
+	# A detached GC is killed on container exit and can leave packed-refs locked.
+	git_mirror_transfer "$duration" -c gc.autoDetach=false -c maintenance.autoDetach=false remote update --prune || ret=$?
 	if [[ "$ret" -ne 0 ]]; then
 		echo "git update failed with rc=$ret"
 		echo "==== SYNC $repo_dir FAILED ===="

@@ -8,6 +8,19 @@ HELPER = Path(__file__).resolve().parents[1] / "helpers/git_mirror.sh"
 
 
 class GitMirrorTests(unittest.TestCase):
+    def test_auto_maintenance_cannot_outlive_container(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "mirror.git"
+            subprocess.run(["git", "init", "--bare", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "--git-dir", str(repo), "remote", "add", "origin", "unused"], check=True)
+            result = subprocess.run(["bash", "-ec", '''
+                source "$1"
+                git_mirror_transfer() { printf '%s\\n' "$@"; return 1; }
+                git_mirror_update unused "$2"
+            ''', "bash", str(HELPER), str(repo)], capture_output=True, text=True)
+            self.assertIn("gc.autoDetach=false", result.stdout)
+            self.assertIn("maintenance.autoDetach=false", result.stdout)
+
     def test_bootstrap_and_configured_deadlines(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory) / "mirror.git"

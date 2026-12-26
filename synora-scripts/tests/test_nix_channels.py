@@ -18,6 +18,44 @@ def load(root):
     return mod
 
 class NixRetentionTests(unittest.TestCase):
+    def test_path_info_timeout_is_bounded_and_retains_published_channel(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            release = root / 'releases/new'
+            release.mkdir(parents=True)
+            (root / 'releases/old').mkdir()
+            (root / 'nixos').symlink_to('releases/old')
+            (root / '.nixos.update').symlink_to('releases/new')
+            (release / '.original-binary-cache-url').write_text('https://cache.nixos.org')
+            (release / 'store-paths.xz').write_bytes(lzma.compress(b'/nix/store/abc-package\n'))
+            mod = load(root)
+            with patch.object(mod, 'download'), patch.object(
+                mod.subprocess, 'run', side_effect=subprocess.TimeoutExpired('nix', 1)
+            ) as run:
+                mod.update_channels(['nixos'])
+            self.assertTrue(mod.failure)
+            self.assertTrue((root / '.nixos.update').is_symlink())
+            self.assertEqual((root / 'nixos').resolve(), root / 'releases/old')
+            self.assertEqual(run.call_count, 2)
+            self.assertTrue(all(call.kwargs['timeout'] > 0 for call in run.call_args_list))
+
+    def test_path_info_retries_a_stalled_batch_in_smaller_parts(self):
+        with tempfile.TemporaryDirectory() as d:
+            mod = load(Path(d))
+            paths = [f'/nix/store/{i}-package'.encode() for i in range(8)]
+            calls = []
+            def path_info(args, **kwargs):
+                self.assertGreater(kwargs['timeout'], 0)
+                roots = [x for x in args if isinstance(x, bytes)]
+                calls.append(roots)
+                if len(calls) == 1:
+                    raise subprocess.TimeoutExpired('nix', 1)
+                return subprocess.CompletedProcess(args, 0, b'\n'.join(roots), b'')
+            with patch.object(mod.subprocess, 'run', side_effect=path_info):
+                results = list(mod.path_info_batches('file:///store', paths, json_output=False))
+            self.assertEqual(len(results), 2)
+            self.assertEqual(calls, [paths, paths[:4], paths[4:]])
+
     def test_first_sync_gc_is_empty_and_safe(self):
         with tempfile.TemporaryDirectory() as d:
             mod=load(Path(d))
@@ -36,6 +74,8 @@ class NixRetentionTests(unittest.TestCase):
             payload=store/'nar'/'abc.nar.xz';payload.write_bytes(b'existing')
             mod=load(root)
             with patch.object(mod.subprocess,'run',return_value=subprocess.CompletedProcess([],1,b'')),self.assertRaises(RuntimeError):
+                mod.garbage_collect()
+            with patch.object(mod.subprocess, 'run', side_effect=subprocess.TimeoutExpired('nix', 1)), self.assertRaises(RuntimeError):
                 mod.garbage_collect()
             self.assertTrue(payload.exists())
             self.assertTrue((store/'abc.narinfo').exists())

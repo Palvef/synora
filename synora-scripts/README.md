@@ -92,6 +92,10 @@ recent releases, aborts before deletion if closure calculation fails, and keeps
 partial downloads while an interrupted update resumes. Historical releases no
 longer referenced after the retention interval are removed. Current channels can
 therefore reference cache objects older than 14 days.
+Each `nix path-info` call checks at most `NIX_MIRROR_PATH_BATCH` roots
+(default 2048) with a `NIX_MIRROR_PATH_TIMEOUT` of 300 seconds by default.
+On timeout, the script retries once in smaller batches. A second timeout
+keeps the published channel in place and prevents incomplete garbage collection.
 If the official binary cache explicitly returns 404/410 for a path required by a
 new release, that channel update is skipped with a warning and its published
 version is retained. Other channels continue updating. No third-party cache is
@@ -140,6 +144,14 @@ flag or repeated architecture lists. Protocol defaults are inherited, then
 repository and URL-path exceptions are applied. Existing `SYNC_APT_ARCHES`,
 `SYNC_YUM_ARCHES`, `*_BY_PATH`, `SYNC_VERSIONS`, and `SYNC_COMPONENTS` remain
 available for explicit job overrides. `SYNC_EXCLUDE_*` always wins.
+
+`tailscale.sh` mirrors the Debian and Ubuntu APT trees under
+`SYNORA_UPSTREAM` into their respective directories under `SYNORA_STORAGE`.
+The selected HTTPS endpoint must expose directory listings for both
+`debian/dists/` and `ubuntu/dists/`. Suites, components and architectures
+are discovered from that endpoint. The APT helper streams package records
+from plain, gzip, xz or bzip2 indexes and verifies the downloaded index
+before publishing it.
 
 For rate-limited APT upstreams, `APT_REQUEST_INTERVAL=1` spaces network
 request starts by at least one second. The default is zero (no added pacing);

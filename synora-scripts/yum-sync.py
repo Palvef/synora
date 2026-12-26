@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from contextlib import ExitStack
 import fcntl
 import bz2
 import gzip
@@ -38,7 +39,9 @@ formatter = logging.Formatter(
     datefmt="%Y-%m-%dT%H:%M:%S",
 )
 handler.setFormatter(formatter)
-logger.addHandler(handler)
+if not logger.handlers:
+    logger.addHandler(handler)
+logger.propagate = False
 
 REPO_SIZE_FILE = os.getenv("REPO_SIZE_FILE", "")
 DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT", "1800"))
@@ -202,7 +205,11 @@ def substitute_vars(s: str, vardict: Dict[str, str]) -> str:
 from repo_selection import Selection
 
 def main():
+    with ExitStack() as resources:
+        sync_repositories(resources)
 
+
+def sync_repositories(resources):
     parser = argparse.ArgumentParser()
     parser.add_argument("base_url", type=str, help="base URL")
     parser.add_argument("os_version", type=str, help="e.g. 7-8,9")
@@ -250,11 +257,9 @@ def main():
     missing_repositories = set()
     if not args.dry_run: args.working_dir.mkdir(parents=True, exist_ok=True)
     # Hold a repository-root lock before touching interrupted createrepo state.
-    sync_lock = None
     if not args.dry_run:
-        sync_lock = (args.working_dir / '.yum-sync.lock').open('a')
+        sync_lock = resources.enter_context((args.working_dir / '.yum-sync.lock').open('a'))
         fcntl.flock(sync_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    cache_dir = tempfile.mkdtemp()
 
     def combination_os_comp(arch):
         matrix = list(repository_matrix(args.base_url, os_list, component_list, [arch], selection))
@@ -286,6 +291,7 @@ def main():
                 print(name, url, flush=True);count+=1
         if not count and not selection.active: raise RuntimeError('No available RPM repositories discovered')
         return
+    cache_dir = resources.enter_context(tempfile.TemporaryDirectory())
     # Isolate each repository: one broken historical branch must not stop all others.
     import mongodb_rpm
     from package_policy import NAME_PATTERNS, prune_excluded
@@ -332,7 +338,6 @@ def main():
                     raise RuntimeError('RPM cleanup path escapes repository')
                 logger.info('Removing unavailable upstream repository %s', name)
                 shutil.rmtree(obsolete)
-    shutil.rmtree(cache_dir)
     if repaired and not failed:
         print('SYNORA_STATUS=success_with_warnings')
         logger.warning('Rebuilt missing upstream RPM indexes: %s', repaired)

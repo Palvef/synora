@@ -35,8 +35,11 @@ else:
     MIRROR_BASE_URL = os.getenv("MIRROR_BASE_URL", 'https://mirrors.tuna.tsinghua.edu.cn/nix-channels')
     WORKING_DIR = os.getenv("SYNORA_STORAGE", 'working-channels')
 
-PATH_BATCH = int(os.getenv('NIX_MIRROR_PATH_BATCH', 8192))
+PATH_BATCH = int(os.getenv('NIX_MIRROR_PATH_BATCH', 2048))
+PATH_TIMEOUT = int(os.getenv('NIX_MIRROR_PATH_TIMEOUT', 300))
 THREADS = int(os.getenv('NIX_MIRROR_THREADS', 10))
+if min(PATH_BATCH, PATH_TIMEOUT, THREADS) <= 0:
+    raise ValueError('Nix batch size, path timeout and thread count must be positive')
 DELETE_OLD = os.getenv('NIX_MIRROR_DELETE_OLD', '1') == '1'
 RETAIN_DAYS = float(os.getenv('NIX_MIRROR_RETAIN_DAYS', 14))
 if RETAIN_DAYS <= 0:
@@ -292,6 +295,36 @@ def removed_official_path(stderr, cache_url):
     except requests.exceptions.RequestException:
         return None
 
+def path_info_batches(store, paths, *, json_output):
+    """Bound each Nix subprocess, including the local closure walk before GC."""
+    cmd = ['nix', 'path-info', '--store', store, '--recursive']
+    if json_output:
+        cmd.append('--json')
+
+    def query(batch):
+        return subprocess.run(cmd + batch, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=PATH_TIMEOUT)
+
+    for start in range(0, len(paths), PATH_BATCH):
+        batch = paths[start:start + PATH_BATCH]
+        if start == 0 or json_output:
+            logging.info('    - Checking paths %d-%d of %d', start + 1, start + len(batch), len(paths))
+        try:
+            yield query(batch)
+        except subprocess.TimeoutExpired:
+            # A stalled Nix worker can block forever on its internal pipe.
+            # subprocess.run has killed and reaped it before we retry.
+            logging.warning('    - nix path-info timed out after %ds; retrying in smaller batches',
+                            PATH_TIMEOUT)
+            step = max(1, (len(batch) + 1) // 2)
+            for offset in range(0, len(batch), step):
+                try:
+                    yield query(batch[offset:offset + step])
+                except subprocess.TimeoutExpired:
+                    yield subprocess.CompletedProcess(cmd, 124, b'', b'nix path-info retry timed out')
+                    return
+
+
 def update_channels(channels):
     global failure
     logging.info(f'- Updating binary cache')
@@ -338,18 +371,7 @@ def update_channels(channels):
                 and b'texlive-2022-env-info' not in path
         ]
 
-        # Batch paths to avoid E2BIG
-
-        for i in range(0, len(paths), PATH_BATCH):
-            batch = paths[i : i + PATH_BATCH]
-            process = subprocess.run(
-                [
-                    'nix', 'path-info',
-                    '--store', upstream_binary_cache,
-                    '--recursive', '--json'
-                ] + batch,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE
-            )
+        for process in path_info_batches(upstream_binary_cache, paths, json_output=True):
             if process.returncode != 0:
                 removed_path = removed_official_path(process.stderr, upstream_binary_cache)
                 if removed_path:
@@ -359,8 +381,7 @@ def update_channels(channels):
                     logging.error(f'    - Error status: {process.returncode}; {(process.stderr or b"").decode("utf-8", errors="replace").strip()}')
                 break
             else:
-                infos = json.loads(process.stdout)
-                for info in infos:
+                for info in json.loads(process.stdout):
                     ha = hash_part(info['path'])
                     one_todo = [
                         name
@@ -371,6 +392,7 @@ def update_channels(channels):
                     if one_todo:
                         todo.append(one_todo)
         else:
+            seen_paths.clear()
             logging.info(f'    - {len(todo)} paths to download')
 
             digits = len(str(len(todo)))
@@ -389,13 +411,17 @@ def update_channels(channels):
                 except (requests.exceptions.ConnectionError, WrongSize):
                     return False
 
+            # Python's executor.map otherwise creates one Future per store path.
             with ThreadPoolExecutor(max_workers=THREADS) as executor:
-                results = executor.map(
-                    lambda job: try_mirror(*job),
-                    enumerate(todo)
-                )
-                if not all(results):
-                    channel_failure = True
+                window = THREADS * 8
+                for start in range(0, len(todo), window):
+                    results = executor.map(
+                        lambda job: try_mirror(*job),
+                        enumerate(todo[start:start + window], start)
+                    )
+                    for ok in results:
+                        if not ok:
+                            channel_failure = True
 
         if removed_path:
             atomic_write_file(chan_path_update / '.upstream-unavailable.json',
@@ -484,20 +510,10 @@ def garbage_collect():
                 and b'texlive-2022-env-info' not in path
         ]
 
-        for i in range(0, len(paths), PATH_BATCH):
-            batch = paths[i : i + PATH_BATCH]
-
-            process = subprocess.run(
-                [
-                    'nix', 'path-info',
-                    '--store', nix_store_dest,
-                    '--recursive'
-                ] + batch,
-                stdout=subprocess.PIPE
-            )
-
+        for process in path_info_batches(nix_store_dest, paths, json_output=False):
             if process.returncode != 0:
-                raise RuntimeError(f'Cannot calculate cache closure for {release}; refusing garbage collection')
+                detail = (process.stderr or b'').decode(errors='replace').strip()[-1000:]
+                raise RuntimeError(f'Cannot calculate cache closure for {release}; refusing garbage collection: {detail}')
             result_paths = process.stdout.decode().splitlines()
             if not result_paths:
                 raise RuntimeError(f'Empty cache closure for {release}; refusing garbage collection')
