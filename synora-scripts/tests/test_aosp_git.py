@@ -48,6 +48,33 @@ class AospMirrorTests(unittest.TestCase):
         self.assertNotEqual(self.fetch().returncode, 0)
         self.assertEqual(self.git('-C', str(self.mirror), 'show-ref'), before)
 
+    def test_bitmap_maintenance_skips_repo_internals_and_bounds_repack(self):
+        storage = self.root / 'android mirror'
+        for name in ('git-repo.git', '.repo/internal.git', 'git-repo.git/objects/inner.git', 'group/path with spaces.git'):
+            (storage / name).mkdir(parents=True, exist_ok=True)
+        commands = self.root / 'calls'
+        for program, code in {
+            'git': """case "$1" in
+                count-objects) echo 'count: 100' ;;
+                repack) echo "$PWD $*" >> "$CALLS" ;;
+            esac""",
+            'du': 'echo "200000\t."',
+        }.items():
+            launcher = self.root / program
+            launcher.write_text('#!/bin/sh\n' + code + '\n')
+            launcher.chmod(0o700)
+        env = dict(os.environ, PATH=str(self.root) + ':' + os.environ['PATH'], CALLS=str(commands),
+                   REPO='/bin/true', HOME=str(self.root), TMPDIR=str(self.root),
+                   SYNORA_STORAGE=str(storage), USE_BITMAP_INDEX='1')
+        subprocess.run(['bash', str(HELPER.parents[1] / 'aosp.sh')], env=env, capture_output=True, check=True)
+        calls = commands.read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual({line.partition(' repack ')[0] for line in calls},
+                         {str(storage / 'git-repo.git'), str(storage / 'group/path with spaces.git')})
+        for line in calls:
+            self.assertIn('--threads=2', line)
+            self.assertIn('--window-memory=128m', line)
+
     def test_symbolic_branch_can_become_normal_commit_branch(self):
         self.assertEqual(self.fetch().returncode, 0)
         self.git('-C', str(self.source), 'symbolic-ref', '--delete', 'refs/heads/security-release')

@@ -40,15 +40,22 @@ function repo_sync() {
 
 function git_repack() {
 	echo "Start writing bitmap index"
-	while read repo; do 
-		cd $repo
-		size=$(du -sk .|cut -f1)
-		total_size=$(($total_size+1024*$size))
+	set -o pipefail
+	# Stop at bare repositories so find does not walk the object databases
+	# that du and Git already inspect. Preserve whitespace in project names.
+	repos=$(mktemp)
+	trap 'rm -f -- "$repos"' EXIT
+	find "$SYNORA_STORAGE" -type d \( -name .repo -prune -o -name '*.git' -prune -print0 \) > "$repos"
+	while IFS= read -r -d '' repo; do
+		cd -- "$repo"
+		size=$(du -sk . | cut -f1)
+		total_size=$((total_size + 1024 * size))
 		loose=$(git count-objects -v | awk '/^count:/{print $2}')
 		if [[ "${loose:-0}" -gt 50 && "$size" -gt "100000" ]]; then
-			git repack -a -b -d
+			# The delta search window is allocated per packing thread.
+			git repack -a -b -d --threads=2 --window-memory=128m
 		fi
-	done < <(find $SYNORA_STORAGE -type d -not -path "*/.repo/*" -name "*.git")
+	done < "$repos"
 }
 
 if [[ ! -d "$SYNORA_STORAGE/git-repo.git" ]]; then

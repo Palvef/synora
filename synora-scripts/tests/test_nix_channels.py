@@ -118,6 +118,26 @@ class NixRetentionTests(unittest.TestCase):
             get.assert_called_once_with('https://cache.nixos.org/'+'0'*32+'.narinfo',stream=True)
             self.assertTrue(any('SYNORA_STATUS=success_with_warnings' in str(call) for call in output.call_args_list))
 
+            # Recheck this exact release before walking the full closure again.
+            (root/'.nixos-test.update').symlink_to('releases/nixos-test@new')
+            with patch.object(mod, 'download'), patch.object(mod.subprocess, 'run', return_value=result) as run, \
+                    patch.object(mod, 'http_get', return_value=Mock(status_code=410)) as get, patch('builtins.print'):
+                mod.update_channels(['nixos-test'])
+            run.assert_not_called()
+            get.assert_called_once_with('https://cache.nixos.org/'+'0'*32+'.narinfo', stream=True)
+            self.assertEqual((root/'nixos-test').resolve(), old)
+            self.assertFalse((root/'.nixos-test.update').is_symlink())
+
+            # A non-missing response requires the normal checks, even if the
+            # same release previously had a confirmed missing store path.
+            (root/'.nixos-test.update').symlink_to('releases/nixos-test@new')
+            with patch.object(mod, 'download'), patch.object(mod.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'[]')) as run, \
+                    patch.object(mod, 'http_get', return_value=Mock(status_code=200)):
+                mod.update_channels(['nixos-test'])
+            run.assert_called_once()
+            self.assertFalse((release/'.upstream-unavailable.json').exists())
+            self.assertEqual((root/'nixos-test').resolve(), release)
+
     def test_transient_metadata_error_remains_failure(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d); release=root/'releases'/'nixos-test@new';release.mkdir(parents=True)

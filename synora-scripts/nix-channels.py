@@ -279,13 +279,15 @@ def hash_part(path):
 
 def removed_official_path(stderr, cache_url):
     """Only an explicit official 404/410 permits abandoning a channel update."""
-    if urlsplit(cache_url).hostname != 'cache.nixos.org':
-        return None
     text = (stderr or b'').decode('utf-8', errors='replace')
-    match = re.search(r"path '(/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-[^'\n]+)' is not valid", text)
-    if not match:
+    match = re.search(r"path '([^'\n]+)' is not valid", text)
+    return confirm_removed_path(match.group(1), cache_url) if match else None
+
+def confirm_removed_path(path, cache_url):
+    if urlsplit(cache_url).hostname != 'cache.nixos.org' or not isinstance(path, str):
         return None
-    path = match.group(1)
+    if not re.fullmatch(r"/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-[^/\n]+", path):
+        return None
     try:
         response = http_get(f'{cache_url}/{hash_part(path)}.narinfo', stream=True)
         try:
@@ -294,6 +296,17 @@ def removed_official_path(stderr, cache_url):
             response.close()
     except requests.exceptions.RequestException:
         return None
+
+def still_unavailable(release, channel, cache_url):
+    # A previously removed path is a hint, never a permanent negative cache.
+    # Require a fresh 404/410 for this exact release before skipping its closure.
+    try:
+        hint = json.loads((release / '.upstream-unavailable.json').read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(hint, dict) or hint.get('channel') != channel or hint.get('source') != cache_url:
+        return None
+    return confirm_removed_path(hint.get('path'), cache_url)
 
 def path_info_batches(store, paths, *, json_output):
     """Bound each Nix subprocess, including the local closure walk before GC."""
@@ -340,6 +353,12 @@ def update_channels(channels):
 
         upstream_binary_cache = (chan_path_update / '.original-binary-cache-url').read_text()
         upstream_binary_cache = upstream_binary_cache.rstrip('/')
+        removed_path = still_unavailable(chan_path_update, channel, upstream_binary_cache)
+        if removed_path:
+            logging.warning(f'    - Official cache still missing {removed_path}; retaining published channel')
+            chan_path_update.unlink()
+            unavailable.append(channel)
+            continue
 
         # All the channels should have https://cache.nixos.org as binary cache
         # URL. We download nix-cache-info here (once per sync) to avoid
@@ -361,7 +380,6 @@ def update_channels(channels):
         todo = []
         seen_paths = set()
         channel_failure = False
-        removed_path = None
 
         # Workaround to temporarily fix https://github.com/tuna/issues/issues/1855
         paths = [
@@ -435,6 +453,7 @@ def update_channels(channels):
             failure = True
             logging.info(f'    - Finished with errors, not updating symlink')
         else:
+            (chan_path_update / '.upstream-unavailable.json').unlink(missing_ok=True)
             (chan_path_update / '.sync-complete').touch()
             chan_path_update.rename(chan_path)
             logging.info(f'    - Finished with success, symlink updated')
